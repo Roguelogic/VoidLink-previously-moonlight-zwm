@@ -43,6 +43,11 @@
                decodeUnit:(PDECODE_UNIT)du
           decodeStartTime:(CFTimeInterval)decodeStartTime;
 
+- (int)submitBorrowedPyroWaveBuffer:(const unsigned char *)data
+                              length:(int)length
+                          decodeUnit:(PDECODE_UNIT)du
+                     decodeStartTime:(CFTimeInterval)decodeStartTime;
+
 - (OSStatus)decodeFrameWithSampleBuffer:(CMSampleBufferRef)sampleBuffer
                             frameNumber:(int)frameNumber
                               frameType:(int)frameType

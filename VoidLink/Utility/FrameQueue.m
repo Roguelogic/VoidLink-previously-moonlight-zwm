@@ -154,6 +154,13 @@
 
 - (int)_unsafeEnqueue:(Frame *)frame withDropTarget:(int)frameDropTarget {
     int dropCount = 0;
+    // Never overflow the ring buffer even if consecutive IDR frames arrive faster than consumption.
+    if (_count >= _capacity) {
+        Frame *oldest = [self _popFrame];
+        [oldest setDurationFromNext:[self _peekFrame]];
+        [self _noteDroppedFrame:oldest];
+        dropCount = 1;
+    }
     // Always accept IDR frames, allow exceeding HWM
     if (frame.frameType == FRAME_TYPE_IDR || _count < frameDropTarget) {
         [self _pushFrame:frame];

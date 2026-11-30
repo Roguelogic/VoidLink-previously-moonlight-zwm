@@ -22,6 +22,7 @@
 #import "Plot.h"
 #import "PlatformThreads.h"
 #import "MetalViewController.h"
+#import "PyroWaveDecoder.h"
 #import "ImGuiPlots.h"
 #import "VoidLink-Swift.h"
 
@@ -61,9 +62,16 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
     AVSampleBufferDisplayLayer* _displayLayer;
     int _videoFormat;
+    int _videoWidth;
+    int _videoHeight;
     int _frameRate;
     BOOL _fullRange;
     BOOL _request10BitCodec;
+    BOOL _proresFormatHdr;
+    BOOL _firstFrameShown;
+    atomic_uint_fast32_t _hdrMetadataVersion;
+    uint32_t _proresFormatMetadataVersion;
+    CFTimeInterval _lastHostFramePts;
 
     NSMutableArray *_parameterSetBuffers;
     NSData *_masteringDisplayColorVolume;
@@ -80,6 +88,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     CADisplayLink *_displayLink;
     NSInteger _maxRefreshRate;
     RenderingBackend _renderingBackend;
+    PyroWaveDecoder *_pyrowaveDecoder;
 
     FramePacingMode _framePacingMode;
     bool _enableTimebase;
@@ -335,16 +344,30 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 - (void)setupWithVideoFormat:(int)videoFormat width:(int)videoWidth height:(int)videoHeight frameRate:(int)frameRate fullRange:(BOOL)fullRange request10BitCodec:(BOOL)request10BitCodec
 {
     self->_videoFormat = videoFormat;
+    self->_videoWidth = videoWidth;
+    self->_videoHeight = videoHeight;
     self->_frameRate = frameRate;
     self->_fullRange = fullRange;
     self->_request10BitCodec = request10BitCodec;
+    self->_proresFormatHdr = NO;
+    self->_firstFrameShown = NO;
+    self->_proresFormatMetadataVersion = UINT32_MAX;
+    self->_lastHostFramePts = 0.0;
 
     // reset plot data in case we've already used it for a previous renderer
     [[ImGuiPlots sharedInstance] clearData];
 
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* settings = [dataMan getSettings];
-    if ([settings.renderingBackend integerValue] == RENDER_AVSB) {
+    BOOL isPyrowave = (videoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0;
+    BOOL forceMetal = isPyrowave || (settings.preferredCodec == TemporarySettingsCodecPreferencePyrowave && [PyroWaveDecoder isSupported]);
+
+    if (_pyrowaveDecoder) {
+        [_pyrowaveDecoder invalidate];
+        _pyrowaveDecoder = nil;
+    }
+
+    if ([settings.renderingBackend integerValue] == RENDER_AVSB && !forceMetal) {
         _renderingBackend = RENDER_AVSB;
         
         if (kEnableFrameInterpolation) {
@@ -356,9 +379,13 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         
         // Choose the appropriate selector based on frame pacing mode
         SEL displayLinkSelector;
-        if (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff) {
-            // Legacy frame pacing or Off mode: use simple displayLinkCallback
+        if (_framePacingMode == FramePacingModeLegacy) {
+            // Legacy frame pacing: pull from moonlight-common-c on CADisplayLink
             displayLinkSelector = @selector(displayLinkCallback:);
+        } else if (_framePacingMode == FramePacingModeOff) {
+            // Off mode submits directly from VideoRecv with DisplayImmediately;
+            // keep CADisplayLink active only to hold 120Hz ProMotion and recover failed layers.
+            displayLinkSelector = @selector(displayLinkKeepaliveCallback:);
         } else {
             // PACING_MODE_VSYNC:
             // Deliver 1 frame at each vsync interval. Ignores server pts timestamps.
@@ -381,6 +408,33 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     } else {
         _renderingBackend = RENDER_METAL;
         // RENDER_METAL begins in StreamFrameViewController.
+    }
+
+    if (isPyrowave) {
+        _pyrowaveDecoder = [[PyroWaveDecoder alloc] initWithDevice:MTLCreateSystemDefaultDevice()
+                                                             width:videoWidth
+                                                            height:videoHeight
+                                                         chroma444:(videoFormat & VIDEO_FORMAT_MASK_YUV444) != 0
+                                                           is10Bit:(videoFormat & VIDEO_FORMAT_MASK_10BIT) != 0];
+        if (!_pyrowaveDecoder) {
+            Log(LOG_E, @"Failed to initialize PyroWave Metal decoder (%dx%d)", videoWidth, videoHeight);
+        }
+        if (videoWidth > 0 && videoHeight > 0) {
+            float newAspectRatio = (float)videoWidth / (float)videoHeight;
+            if (fabsf(newAspectRatio - _decodedAspectRatio) > 0.001f) {
+                _decodedAspectRatio = newAspectRatio;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self->_streamAspectRatio = newAspectRatio;
+                    if ([self->_view respondsToSelector:@selector(setStreamAspectRatio:)]) {
+                        self->_view.streamAspectRatio = newAspectRatio;
+                    }
+                    [self updateDisplayLayerLayout];
+                    [[NSNotificationCenter defaultCenter] postNotificationName:@"StreamAspectRatioChanged"
+                                                                        object:self
+                                                                      userInfo:@{@"aspectRatio": @(newAspectRatio)}];
+                });
+            }
+        }
     }
 }
 
@@ -417,7 +471,15 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     } mutableCopy];
 #else
     NSNumber *nativePixelFormat = nil;
-    if (self->_videoFormat & VIDEO_FORMAT_MASK_YUV444) {
+    if (self->_videoFormat & VIDEO_FORMAT_MASK_PRORES) {
+        if (self->_videoFormat & (VIDEO_FORMAT_PRORES_4444 | VIDEO_FORMAT_PRORES_4444_HDR)) {
+            // Native 10-bit 4:4:4 legal-range biplanar output ('x444') stays on Apple Silicon ProRes HW decode (~5ms vs ~30ms SW for 'xf44').
+            nativePixelFormat = @(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange);
+        } else {
+            // Native 10-bit 4:2:2 biplanar output ('x422') avoids chroma conversion in VT hardware decode.
+            nativePixelFormat = @(kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange);
+        }
+    } else if (self->_videoFormat & VIDEO_FORMAT_MASK_YUV444) {
         NSNumber *frFormat = _request10BitCodec ? @(kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) : @(kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
         NSNumber *vrFormat = _request10BitCodec ? @(kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange) : @(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange);
         nativePixelFormat = self->_fullRange ? frFormat : vrFormat;
@@ -584,7 +646,12 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 }
 
-#pragma mark DisplayLink - Legacy Frame Pacing
+#pragma mark DisplayLink - Off Mode Keepalive & Legacy Frame Pacing
+
+- (void)displayLinkKeepaliveCallback:(CADisplayLink *)sender
+{
+    [self checkDisplayLayer];
+}
 
 // Legacy frame pacing callback - matches upstream/Integration behavior exactly
 - (void)displayLinkCallback:(CADisplayLink *)sender
@@ -756,6 +823,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_pyrowaveDecoder invalidate];
+    _pyrowaveDecoder = nil;
     if (_formatDesc != NULL) {
         CFRelease(_formatDesc);
     }
@@ -773,6 +842,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [self->_frameQueue stopForOwner:self];
+        [self->_pyrowaveDecoder invalidate];
+        self->_pyrowaveDecoder = nil;
         
         if (self->_renderingBackend == RENDER_AVSB) {
             [self->_displayLink invalidate];
@@ -1050,7 +1121,152 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     return formatDesc;
 }
 
+- (CMVideoFormatDescriptionRef)createProResFormatDescriptionWithHdr:(BOOL)hdrActive {
+    CMVideoCodecType codecType = kCMVideoCodecType_AppleProRes422LT;
+    if (_videoFormat & (VIDEO_FORMAT_PRORES_422_PROXY | VIDEO_FORMAT_PRORES_422_PROXY_HDR)) {
+        codecType = kCMVideoCodecType_AppleProRes422Proxy;
+    } else if (_videoFormat & (VIDEO_FORMAT_PRORES_422 | VIDEO_FORMAT_PRORES_422_HDR)) {
+        codecType = kCMVideoCodecType_AppleProRes422;
+    } else if (_videoFormat & (VIDEO_FORMAT_PRORES_4444 | VIDEO_FORMAT_PRORES_4444_HDR)) {
+        codecType = kCMVideoCodecType_AppleProRes4444;
+    }
+
+    NSMutableDictionary *extensions = [NSMutableDictionary dictionary];
+    extensions[(__bridge NSString *)kCMFormatDescriptionExtension_FullRangeVideo] = @NO;
+    if (hdrActive) {
+        extensions[(__bridge NSString *)kCMFormatDescriptionExtension_ColorPrimaries] =
+            (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_2020;
+        extensions[(__bridge NSString *)kCMFormatDescriptionExtension_TransferFunction] =
+            (__bridge NSString *)kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ;
+        extensions[(__bridge NSString *)kCMFormatDescriptionExtension_YCbCrMatrix] =
+            (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_2020;
+        if (_masteringDisplayColorVolume) {
+            extensions[(__bridge NSString *)kCMFormatDescriptionExtension_MasteringDisplayColorVolume] = _masteringDisplayColorVolume;
+        }
+        if (_contentLightLevelInfo) {
+            extensions[(__bridge NSString *)kCMFormatDescriptionExtension_ContentLightLevelInfo] = _contentLightLevelInfo;
+        }
+    } else {
+        extensions[(__bridge NSString *)kCMFormatDescriptionExtension_ColorPrimaries] =
+            (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2;
+        extensions[(__bridge NSString *)kCMFormatDescriptionExtension_TransferFunction] =
+            (__bridge NSString *)kCMFormatDescriptionTransferFunction_ITU_R_709_2;
+        extensions[(__bridge NSString *)kCMFormatDescriptionExtension_YCbCrMatrix] =
+            (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2;
+    }
+
+    CMVideoFormatDescriptionRef formatDesc = NULL;
+    OSStatus status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault,
+                                                     codecType,
+                                                     _videoWidth,
+                                                     _videoHeight,
+                                                     (__bridge CFDictionaryRef)extensions,
+                                                     &formatDesc);
+    if (status != noErr) {
+        Log(LOG_E, @"Failed to create Apple ProRes format description: %d", (int)status);
+        return NULL;
+    }
+    Log(LOG_I, @"Constructed Apple ProRes format description (%dx%d, hdr=%d)", _videoWidth, _videoHeight, hdrActive);
+    return formatDesc;
+}
+
 #pragma mark VideoRecv thread - Decoder
+
+- (int)submitPyroWaveBuffer:(const unsigned char *)data
+                      length:(int)length
+                  decodeUnit:(PDECODE_UNIT)du
+             decodeStartTime:(CFTimeInterval)decodeStartTime
+{
+    id<MTLSharedEvent> readyEvent = nil;
+    uint64_t readyValue = 0;
+    void (^releaseBlock)(void) = nil;
+    NSArray<id<MTLTexture>> *planes = nil;
+    if (_pyrowaveDecoder && length > 0) {
+        __weak VideoDecoderRenderer *weakSelf = self;
+        planes = [_pyrowaveDecoder decodeFrameData:data
+                                             length:(size_t)length
+                                         readyEvent:&readyEvent
+                                         readyValue:&readyValue
+                                  completionHandler:^(BOOL ok) {
+            VideoDecoderRenderer *strongSelf = weakSelf;
+            if (!ok || !strongSelf || strongSelf->_appInBackground) {
+                return;
+            }
+            PlotMetrics decodeMetrics = {};
+            [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_DECODE value:(CACurrentMediaTime() - decodeStartTime) * 1000.0 plotMetrics:&decodeMetrics];
+            [strongSelf safeCopyMetricsTo:&strongSelf->_decodeMetrics from:&decodeMetrics];
+        }
+                                       releaseBlock:&releaseBlock];
+    }
+
+    if (!planes) {
+        return DR_OK;
+    }
+
+    BOOL is10Bit = (_videoFormat & VIDEO_FORMAT_MASK_10BIT) != 0;
+    BOOL is444 = (_videoFormat & VIDEO_FORMAT_MASK_YUV444) != 0;
+    BOOL isHdr = du->hdrActive || is10Bit;
+    int colorSpace = isHdr ? COLORSPACE_REC_2020 : COLORSPACE_REC_709;
+    // shortcut: macOS ScreenCaptureKit 4:4:4 ('xf44') is always full range; add wire range negotiation if pairing with limited-range non-Apple 4:4:4 hosts
+    BOOL fullRange = is444 ? YES : (is10Bit ? NO : _fullRange);
+
+    // Enqueue PyroWave frames as FRAME_TYPE_PFRAME so FrameQueue drops stale
+    // frames instead of exhausting the decoder texture pool.
+    Frame *frame = [[Frame alloc] initWithMetalPlanes:planes
+                                                width:(size_t)_videoWidth
+                                               height:(size_t)_videoHeight
+                                           colorSpace:colorSpace
+                                            fullRange:fullRange
+                                                isHdr:isHdr
+                                              is10Bit:is10Bit
+                                          frameNumber:du->frameNumber
+                                            frameType:FRAME_TYPE_PFRAME
+                                                  pts:CMTimeMake((int64_t)du->rtpTimestamp, 90000)
+                                         releaseBlock:releaseBlock];
+    frame.metalReadyEvent = readyEvent;
+    frame.metalReadyValue = readyValue;
+
+    if (!self->_firstFrameShown) {
+        self->_firstFrameShown = YES;
+        dispatch_block_t showBlock = ^{
+            [self->_callbacks videoContentShown];
+        };
+        if ([NSThread isMainThread]) {
+            showBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), showBlock);
+        }
+    }
+
+    int framesDropped = [self->_frameQueue enqueue:frame withSlackSize:3];
+    if (!self->_appInBackground) {
+        static PlotMetrics frameQueueMetrics = {};
+        [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_QUEUED_FRAMES value:[self->_frameQueue count] plotMetrics:&frameQueueMetrics];
+        [self safeCopyMetricsTo:&self->_frameQueueMetrics from:&frameQueueMetrics];
+
+        [[ImGuiPlots sharedInstance] observeFloat:PLOT_DROPPED value:framesDropped];
+
+        if (self->_lastHostFramePts > 0.0 && frame.pts > self->_lastHostFramePts) {
+            [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - self->_lastHostFramePts) * 1000.0];
+        }
+        self->_lastHostFramePts = frame.pts;
+    }
+    return DR_OK;
+}
+
+- (int)submitBorrowedPyroWaveBuffer:(const unsigned char *)data
+                              length:(int)length
+                          decodeUnit:(PDECODE_UNIT)du
+                     decodeStartTime:(CFTimeInterval)decodeStartTime
+{
+    if ((_videoFormat & VIDEO_FORMAT_MASK_PYROWAVE) == 0) {
+        return DR_OK;
+    }
+    return [self submitPyroWaveBuffer:data
+                               length:length
+                           decodeUnit:du
+                      decodeStartTime:decodeStartTime];
+}
 
 // This function must free data for bufferType == BUFFER_TYPE_PICDATA
 - (int)submitDecodeBuffer:(unsigned char *)data
@@ -1059,9 +1275,25 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                decodeUnit:(PDECODE_UNIT)du
           decodeStartTime:(CFTimeInterval)decodeStartTime
 {
+    if (_videoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
+        if (bufferType != BUFFER_TYPE_PICDATA) {
+            // Non-PICDATA buffers are not owned by us.
+            return DR_OK;
+        }
+
+        int ret = [self submitPyroWaveBuffer:data
+                                      length:length
+                                  decodeUnit:du
+                             decodeStartTime:decodeStartTime];
+        free(data);
+        return ret;
+    }
+
     OSStatus status;
+    BOOL isProRes = (_videoFormat & VIDEO_FORMAT_MASK_PRORES) != 0;
 
     // Construct a new format description object each time we receive an IDR frame
+    // (for intra-only ProRes, reuse _formatDesc unless HDR mode or HDR10 metadata changed).
     if (du->frameType == FRAME_TYPE_IDR) {
         if (bufferType != BUFFER_TYPE_PICDATA) {
             if (bufferType == BUFFER_TYPE_VPS || bufferType == BUFFER_TYPE_SPS || bufferType == BUFFER_TYPE_PPS) {
@@ -1076,117 +1308,130 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             return DR_OK;
         }
 
-        // Create the new format description when we get the first picture data buffer of an IDR frame.
-        // This is the only way we know that there is no more CSD for this frame.
-        //
-        // NB: This logic depends on the fact that we submit all picture data in one buffer!
+        uint32_t currentHdrVersion = atomic_load_explicit(&_hdrMetadataVersion, memory_order_relaxed);
+        BOOL shouldRebuildFormatDesc = !isProRes ||
+                                       _formatDesc == NULL ||
+                                       _proresFormatHdr != du->hdrActive ||
+                                       _proresFormatMetadataVersion != currentHdrVersion;
 
-        // Free the old format description
-        if (_formatDesc != NULL) {
-            CFRelease(_formatDesc);
-            _formatDesc = NULL;
-        }
+        if (shouldRebuildFormatDesc) {
+            // Create the new format description when we get the first picture data buffer of an IDR frame.
+            // This is the only way we know that there is no more CSD for this frame.
+            //
+            // NB: This logic depends on the fact that we submit all picture data in one buffer!
 
-        if (_videoFormat & VIDEO_FORMAT_MASK_H264) {
-            // Construct parameter set arrays for the format description
-            size_t parameterSetCount = [_parameterSetBuffers count];
-            const uint8_t* parameterSetPointers[parameterSetCount];
-            size_t parameterSetSizes[parameterSetCount];
-            for (int i = 0; i < parameterSetCount; i++) {
-                NSData* parameterSet = _parameterSetBuffers[i];
-                parameterSetPointers[i] = parameterSet.bytes;
-                parameterSetSizes[i] = parameterSet.length;
-            }
-
-            Log(LOG_I, @"Constructing new H264 format description");
-            status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault,
-                                                                         parameterSetCount,
-                                                                         parameterSetPointers,
-                                                                         parameterSetSizes,
-                                                                         NAL_LENGTH_PREFIX_SIZE,
-                                                                         &_formatDesc);
-            if (status != noErr) {
-                Log(LOG_E, @"Failed to create H264 format description: %d", (int)status);
+            // Free the old format description
+            if (_formatDesc != NULL) {
+                CFRelease(_formatDesc);
                 _formatDesc = NULL;
             }
 
-            LogOnce(LOG_I, @"H264 format description: %@", _formatDesc);
+            if (_videoFormat & VIDEO_FORMAT_MASK_H264) {
+                // Construct parameter set arrays for the format description
+                size_t parameterSetCount = [_parameterSetBuffers count];
+                const uint8_t* parameterSetPointers[parameterSetCount];
+                size_t parameterSetSizes[parameterSetCount];
+                for (int i = 0; i < parameterSetCount; i++) {
+                    NSData* parameterSet = _parameterSetBuffers[i];
+                    parameterSetPointers[i] = parameterSet.bytes;
+                    parameterSetSizes[i] = parameterSet.length;
+                }
 
-            // Free parameter set buffers after submission
-            [_parameterSetBuffers removeAllObjects];
-        }
-        else if (_videoFormat & VIDEO_FORMAT_MASK_H265) {
-            // Construct parameter set arrays for the format description
-            size_t parameterSetCount = [_parameterSetBuffers count];
-            const uint8_t* parameterSetPointers[parameterSetCount];
-            size_t parameterSetSizes[parameterSetCount];
-            for (int i = 0; i < parameterSetCount; i++) {
-                NSData* parameterSet = _parameterSetBuffers[i];
-                parameterSetPointers[i] = parameterSet.bytes;
-                parameterSetSizes[i] = parameterSet.length;
+                Log(LOG_I, @"Constructing new H264 format description");
+                status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault,
+                                                                             parameterSetCount,
+                                                                             parameterSetPointers,
+                                                                             parameterSetSizes,
+                                                                             NAL_LENGTH_PREFIX_SIZE,
+                                                                             &_formatDesc);
+                if (status != noErr) {
+                    Log(LOG_E, @"Failed to create H264 format description: %d", (int)status);
+                    _formatDesc = NULL;
+                }
+
+                LogOnce(LOG_I, @"H264 format description: %@", _formatDesc);
+
+                // Free parameter set buffers after submission
+                [_parameterSetBuffers removeAllObjects];
+            }
+            else if (_videoFormat & VIDEO_FORMAT_MASK_H265) {
+                // Construct parameter set arrays for the format description
+                size_t parameterSetCount = [_parameterSetBuffers count];
+                const uint8_t* parameterSetPointers[parameterSetCount];
+                size_t parameterSetSizes[parameterSetCount];
+                for (int i = 0; i < parameterSetCount; i++) {
+                    NSData* parameterSet = _parameterSetBuffers[i];
+                    parameterSetPointers[i] = parameterSet.bytes;
+                    parameterSetSizes[i] = parameterSet.length;
+                }
+
+                Log(LOG_I, @"Constructing new HEVC format description");
+
+                NSMutableDictionary* videoFormatParams = [[NSMutableDictionary alloc] init];
+
+                if (_contentLightLevelInfo) {
+                    [videoFormatParams setObject:_contentLightLevelInfo forKey:(__bridge NSString*)kCMFormatDescriptionExtension_ContentLightLevelInfo];
+                }
+
+                if (_masteringDisplayColorVolume) {
+                    [videoFormatParams setObject:_masteringDisplayColorVolume forKey:(__bridge NSString*)kCMFormatDescriptionExtension_MasteringDisplayColorVolume];
+                }
+
+                status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,
+                                                                             parameterSetCount,
+                                                                             parameterSetPointers,
+                                                                             parameterSetSizes,
+                                                                             NAL_LENGTH_PREFIX_SIZE,
+                                                                             (__bridge CFDictionaryRef)videoFormatParams,
+                                                                             &_formatDesc);
+
+                if (status != noErr) {
+                    Log(LOG_E, @"Failed to create HEVC format description: %d", (int)status);
+                    _formatDesc = NULL;
+                }
+
+                LogOnce(LOG_I, @"HEVC format description: %@", _formatDesc);
+
+                // Free parameter set buffers after submission
+                [_parameterSetBuffers removeAllObjects];
+            }
+            else if (_videoFormat & VIDEO_FORMAT_MASK_AV1) {
+                NSData* fullFrameData = [NSData dataWithBytesNoCopy:data length:length freeWhenDone:NO];
+
+                Log(LOG_I, @"Constructing new AV1 format description");
+                _formatDesc = [self createAV1FormatDescriptionForIDRFrame:fullFrameData];
+            }
+            else if (isProRes) {
+                _formatDesc = [self createProResFormatDescriptionWithHdr:du->hdrActive];
+                _proresFormatHdr = du->hdrActive;
+                _proresFormatMetadataVersion = currentHdrVersion;
+            }
+            else {
+                // Unsupported codec!
+                abort();
             }
 
-            Log(LOG_I, @"Constructing new HEVC format description");
-
-            NSMutableDictionary* videoFormatParams = [[NSMutableDictionary alloc] init];
-
-            if (_contentLightLevelInfo) {
-                [videoFormatParams setObject:_contentLightLevelInfo forKey:(__bridge NSString*)kCMFormatDescriptionExtension_ContentLightLevelInfo];
-            }
-
-            if (_masteringDisplayColorVolume) {
-                [videoFormatParams setObject:_masteringDisplayColorVolume forKey:(__bridge NSString*)kCMFormatDescriptionExtension_MasteringDisplayColorVolume];
-            }
-
-            status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,
-                                                                         parameterSetCount,
-                                                                         parameterSetPointers,
-                                                                         parameterSetSizes,
-                                                                         NAL_LENGTH_PREFIX_SIZE,
-                                                                         (__bridge CFDictionaryRef)videoFormatParams,
-                                                                         &_formatDesc);
-
-            if (status != noErr) {
-                Log(LOG_E, @"Failed to create HEVC format description: %d", (int)status);
-                _formatDesc = NULL;
-            }
-
-            LogOnce(LOG_I, @"HEVC format description: %@", _formatDesc);
-
-            // Free parameter set buffers after submission
-            [_parameterSetBuffers removeAllObjects];
-        }
-        else if (_videoFormat & VIDEO_FORMAT_MASK_AV1) {
-            NSData* fullFrameData = [NSData dataWithBytesNoCopy:data length:length freeWhenDone:NO];
-
-            Log(LOG_I, @"Constructing new AV1 format description");
-            _formatDesc = [self createAV1FormatDescriptionForIDRFrame:fullFrameData];
-        }
-        else {
-            // Unsupported codec!
-            abort();
-        }
-
-        // Only VideoRecv reads the compressed format. Send scalar layout state
-        // to the main thread instead of letting layout retain/release this object.
-        if (_formatDesc != NULL) {
-            CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(_formatDesc);
-            if (dimensions.width > 0 && dimensions.height > 0) {
-                float newAspectRatio = (float)dimensions.width / (float)dimensions.height;
-                if (fabsf(newAspectRatio - _decodedAspectRatio) > 0.001f) {
-                    Log(LOG_I, @"Resolution change detected in IDR frame: %dx%d (aspect ratio %.4f -> %.4f)",
-                        dimensions.width, dimensions.height, _decodedAspectRatio, newAspectRatio);
-                    _decodedAspectRatio = newAspectRatio;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        self->_streamAspectRatio = newAspectRatio;
-                        if ([self->_view respondsToSelector:@selector(setStreamAspectRatio:)]) {
-                            self->_view.streamAspectRatio = newAspectRatio;
-                        }
-                        [self updateDisplayLayerLayout];
-                        [[NSNotificationCenter defaultCenter] postNotificationName:@"StreamAspectRatioChanged"
-                                                                            object:self
-                                                                          userInfo:@{@"aspectRatio": @(newAspectRatio)}];
-                    });
+            // Only VideoRecv reads the compressed format. Send scalar layout state
+            // to the main thread instead of letting layout retain/release this object.
+            if (_formatDesc != NULL) {
+                CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(_formatDesc);
+                if (dimensions.width > 0 && dimensions.height > 0) {
+                    float newAspectRatio = (float)dimensions.width / (float)dimensions.height;
+                    if (fabsf(newAspectRatio - _decodedAspectRatio) > 0.001f) {
+                        Log(LOG_I, @"Resolution change detected in IDR frame: %dx%d (aspect ratio %.4f -> %.4f)",
+                            dimensions.width, dimensions.height, _decodedAspectRatio, newAspectRatio);
+                        _decodedAspectRatio = newAspectRatio;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            self->_streamAspectRatio = newAspectRatio;
+                            if ([self->_view respondsToSelector:@selector(setStreamAspectRatio:)]) {
+                                self->_view.streamAspectRatio = newAspectRatio;
+                            }
+                            [self updateDisplayLayerLayout];
+                            [[NSNotificationCenter defaultCenter] postNotificationName:@"StreamAspectRatioChanged"
+                                                                                object:self
+                                                                              userInfo:@{@"aspectRatio": @(newAspectRatio)}];
+                        });
+                    }
                 }
             }
         }
@@ -1250,7 +1495,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     CMSampleBufferRef sampleBuffer;
     CMTime presentationTimeStamp;
-    if (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff) {
+    if (self->_renderingBackend == RENDER_AVSB && (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff)) {
         presentationTimeStamp = CMTimeMake(du->presentationTimeUs / 1000, 1000);
     } else {
         presentationTimeStamp = CMTimeMake((int64_t)du->rtpTimestamp, 90000);
@@ -1263,10 +1508,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         .decodeTimeStamp = kCMTimeInvalid,
     };
 
+    size_t sampleSize = (size_t)length;
     status = CMSampleBufferCreateReady(kCFAllocatorDefault,
                                        frameBlockBuffer,
                                        _formatDesc, 1, 1,
-                                       &sampleTiming, 0, NULL,
+                                       &sampleTiming,
+                                       isProRes ? 1 : 0,
+                                       isProRes ? &sampleSize : NULL,
                                        &sampleBuffer);
     if (status != noErr) {
         Log(LOG_E, @"CMSampleBufferCreate failed: %d", (int)status);
@@ -1275,17 +1523,33 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return DR_NEED_IDR;
     }
 
-    if (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff) {
+    if (self->_renderingBackend == RENDER_AVSB && (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff)) {
+        if (_framePacingMode == FramePacingModeOff) {
+            CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
+            if (attachments && CFArrayGetCount(attachments) > 0) {
+                CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+                CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+            }
+        }
+
         // Enqueue the next frame
         if(appDidEnterBackgroundWithoutPip) [self->_displayLayer flush];
         else [self->_displayLayer enqueueSampleBuffer:sampleBuffer];
 
-        if (du->frameType == FRAME_TYPE_IDR) {
-            // Ensure the layer is visible now
-            self->_displayLayer.hidden = NO;
+        if (du->frameType == FRAME_TYPE_IDR && (!isProRes || !self->_firstFrameShown)) {
+            self->_firstFrameShown = YES;
+            dispatch_block_t showBlock = ^{
+                // Ensure the layer is visible now
+                self->_displayLayer.hidden = NO;
 
-            // Tell our parent VC to hide the progress indicator
-            [self->_callbacks videoContentShown];
+                // Tell our parent VC to hide the progress indicator
+                [self->_callbacks videoContentShown];
+            };
+            if ([NSThread isMainThread]) {
+                showBlock();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), showBlock);
+            }
         }
     } else {
         OSStatus decodeStatus = [self decodeFrameWithSampleBuffer:sampleBuffer
@@ -1312,8 +1576,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     id frameFormatOwner = (__bridge id)frameFormat;
     // Synchronize access to decompression session to prevent race conditions during background/foreground transitions
     @synchronized(self) {
-        // Check if we need to create/recreate the decompression session
-        BOOL needsNewSession = (frameType == FRAME_TYPE_IDR || _decompressionSession == nil);
+        // Check if we need to create/recreate the decompression session.
+        // ProRes is intra-only (every frame is IDR), so reuse the session unless format changed.
+        BOOL isProRes = (self->_videoFormat & VIDEO_FORMAT_MASK_PRORES) != 0;
+        BOOL needsNewSession = (_decompressionSession == nil || (!isProRes && frameType == FRAME_TYPE_IDR));
 
         // Also check if the session might have been invalidated by iOS during background
         if (!needsNewSession && _decompressionSession != nil) {
@@ -1389,8 +1655,14 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                         frame = [[Frame alloc] initWithSampleBuffer:sampleBufferOut frameNumber:frameNumber frameType:frameType];
                     } else {
                         // Frame adopts the retained pixelBuffer.
-                        frame = [[Frame alloc] initWithPixelBufffer:pixelBuffer frameNumber:frameNumber frameType:frameType pts:presentationTimestamp];
+                        // ProRes is intra-only so dropping stale queued frames never breaks decoding.
+                        int queuedFrameType = isProRes ? FRAME_TYPE_PFRAME : frameType;
+                        frame = [[Frame alloc] initWithPixelBufffer:pixelBuffer frameNumber:frameNumber frameType:queuedFrameType pts:presentationTimestamp];
                         [frame setFormatDesc:(__bridge CMVideoFormatDescriptionRef)frameFormatOwner];
+                        if (!self->_firstFrameShown) {
+                            self->_firstFrameShown = YES;
+                            [self->_callbacks videoContentShown];
+                        }
                     }
 
                     FrameInterpolator *interpolator = self->_frameInterpolator;
@@ -1423,11 +1695,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
                                     [[ImGuiPlots sharedInstance] observeFloat:PLOT_DROPPED value:framesDropped];
 
-                                    static CFTimeInterval lastHostFrame = 0.0f;
-                                    if (lastHostFrame != 0) {
-                                        [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - lastHostFrame) * 1000.0];
+                                    if (self->_lastHostFramePts > 0.0 && frame.pts > self->_lastHostFramePts) {
+                                        [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - self->_lastHostFramePts) * 1000.0];
                                     }
-                                    lastHostFrame = frame.pts;
+                                    self->_lastHostFramePts = frame.pts;
 
                                     static PlotMetrics decodeMetrics = {};
                                     [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_DECODE value:(CACurrentMediaTime() - decodeStartTime) * 1000.0 plotMetrics:&decodeMetrics];
@@ -1449,11 +1720,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
                         // It's important we capture host metrics on the incoming thread, as this frame object
                         // may have been dropped by the above enqueue
-                        static CFTimeInterval lastHostFrame = 0.0f;
-                        if (lastHostFrame != 0) {
-                            [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - lastHostFrame) * 1000.0];
+                        if (self->_lastHostFramePts > 0.0 && frame.pts > self->_lastHostFramePts) {
+                            [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - self->_lastHostFramePts) * 1000.0];
                         }
-                        lastHostFrame = frame.pts;
+                        self->_lastHostFramePts = frame.pts;
 
                         // Decode time is not graphed because it is marked as hidden, but we can use the same mechanism for the value used by stats
                         static PlotMetrics decodeMetrics = {};
@@ -1541,6 +1811,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     // If the metadata changed, request an IDR frame to re-create the CMVideoFormatDescription
     if (metadataChanged) {
+        atomic_fetch_add_explicit(&_hdrMetadataVersion, 1, memory_order_relaxed);
         LiRequestIdrFrame();
     }
 }

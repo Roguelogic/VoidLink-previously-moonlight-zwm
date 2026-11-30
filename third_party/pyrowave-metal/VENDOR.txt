@@ -1,0 +1,2 @@
+PyroWave Metal decoder vendored from upstream Themaister/pyrowave (metal/ directory without pyrowave_encoder.mm + LICENSE).
+Commit: a32b05e03d70826b19d4d11ff74fe166ed74371b (https://github.com/Themaister/pyrowave)

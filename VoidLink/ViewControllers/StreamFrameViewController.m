@@ -22,6 +22,7 @@
 #import "PaddedLabel.h"
 #import "ImGuiRenderer.h"
 #import "MetalVideoRenderer.h"
+#import "PyroWaveDecoder.h"
 #if !TARGET_OS_TV
 #import "CustomEdgeSlideGestureRecognizer.h"
 #import "CustomTapGestureRecognizer.h"
@@ -1118,7 +1119,8 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [self.view addSubview:_spinner];
     [self.view addSubview:_tipLabel];
     
-    if ([_settings.renderingBackend intValue] == RENDER_METAL) {
+    if ([_settings.renderingBackend intValue] == RENDER_METAL ||
+        (_settings.preferredCodec == TemporarySettingsCodecPreferencePyrowave && [PyroWaveDecoder isSupported])) {
         // Metal view for video
         Log(LOG_I, @"StreamFrameViewController creating MetalViewController");
         self.metalViewController = [[MetalViewController alloc] initWithFrame:self.view.bounds
@@ -1708,7 +1710,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         _streamVideoRenderView.frame = _streamView.bounds;
 
         // Handle resize for meetal renderer
-        if ([_settings.renderingBackend intValue] == RENDER_METAL && self.metalViewController) {
+        if (self.metalViewController) {
             self.metalViewController.view.frame = self.view.bounds;
             [self.metalViewController.view setNeedsLayout];
             [self.metalViewController.view layoutIfNeeded];
@@ -1784,7 +1786,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         [self.pipController stopPictureInPicture];
     }
     
-    if ([_settings.renderingBackend intValue] == RENDER_METAL && self.metalViewController) {
+    if (self.metalViewController) {
         Log(LOG_I, @"Resuming Metal renderer on foreground");
         [self.metalViewController resumeRendering];
     }
@@ -1812,7 +1814,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     } else {
         appDidEnterBackgroundWithoutPip = true;
 
-        if ([_settings.renderingBackend intValue] == RENDER_METAL && self.metalViewController) {
+        if (self.metalViewController) {
             Log(LOG_I, @"Pausing Metal renderer on background");
             [self.metalViewController pauseRendering];
         }
@@ -1881,7 +1883,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         self->_spinner.hidden = YES;
         
         // Ensure correct view hierarchy before showing OSC
-        if ([self->_settings.renderingBackend intValue] == RENDER_METAL && self.metalViewController) {
+        if (self.metalViewController) {
             [self.view sendSubviewToBack:self.metalViewController.view];
         }
         // For AVSB renderer, ensure streamView is at the back so OSC layers show

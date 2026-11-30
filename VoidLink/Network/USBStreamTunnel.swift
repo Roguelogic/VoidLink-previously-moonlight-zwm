@@ -98,6 +98,7 @@ import UIKit
             do {
                 let parameters = tcpParameters()
                 parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+                parameters.allowLocalEndpointReuse = true
                 let server = try NWListener(using: parameters)
                 listener = server
                 server.stateUpdateHandler = { [weak server] state in
@@ -109,6 +110,8 @@ import UIKit
                         NSLog("USB tunnel discovery listener failed: %@", String(describing: error))
                         listener = nil
                         server.cancel()
+                    case .cancelled:
+                        listener = nil
                     default:
                         break
                     }
@@ -494,12 +497,18 @@ import UIKit
 }
 
 @objc final class USBStreamVideoChannel: NSObject {
+    private static let maxReadChunkBytes = 512 * 1024
+    private static let maxQueuedBytes = 4 * 1024 * 1024
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let condition = NSCondition()
     private var token: String?
-    private var chunk: Data?
+    private var chunks: [Data] = []
+    private var headIndex = 0
     private var offset = 0
+    private var queuedBytes = 0
+    private var receiveInFlight = false
     private var ended = false
     private var readerStarted = false
 
@@ -513,16 +522,18 @@ import UIKit
 
     private func receive() {
         condition.lock()
-        let canRead = !ended && chunk == nil
+        let canRead = !ended && !receiveInFlight && queuedBytes < Self.maxQueuedBytes
+        if canRead { receiveInFlight = true }
         condition.unlock()
         guard canRead else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, complete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: Self.maxReadChunkBytes) { [weak self] data, _, complete, error in
             guard let self else { return }
             self.condition.lock()
+            self.receiveInFlight = false
             if !self.ended {
                 if let data, !data.isEmpty {
-                    self.chunk = data
-                    self.offset = 0
+                    self.chunks.append(data)
+                    self.queuedBytes += data.count
                 }
                 if complete || error != nil {
                     self.ended = true
@@ -530,7 +541,7 @@ import UIKit
                 }
                 self.condition.broadcast()
             }
-            let readAgain = !self.ended && self.chunk == nil
+            let readAgain = !self.ended && !self.receiveInFlight && self.queuedBytes < Self.maxQueuedBytes
             self.condition.unlock()
             if readAgain { self.receive() }
         }
@@ -539,7 +550,10 @@ import UIKit
     @objc func close() {
         condition.lock()
         ended = true
-        chunk = nil
+        chunks.removeAll()
+        headIndex = 0
+        offset = 0
+        queuedBytes = 0
         token = nil
         condition.broadcast()
         condition.unlock()
@@ -576,23 +590,43 @@ import UIKit
                 if error != nil { self?.close() }
             })
         }
-        if chunk == nil && !ended {
+        if queuedBytes == 0 && !ended {
             let deadline = Date(timeIntervalSinceNow: Double(timeout) / 1000)
-            while chunk == nil && !ended && condition.wait(until: deadline) {}
+            while queuedBytes == 0 && !ended && condition.wait(until: deadline) {}
         }
-        guard let chunk else {
+        guard queuedBytes > 0 else {
             let result: Int32 = ended ? -1 : 0
             condition.unlock()
             return result
         }
-        let count = min(capacity, chunk.count - offset)
-        let start = chunk.startIndex + offset
-        chunk.copyBytes(to: UnsafeMutableRawBufferPointer(start: buffer, count: count), from: start..<(start + count))
-        offset += count
-        let drained = offset == chunk.count
-        if drained { self.chunk = nil }
+        var totalCopied = 0
+        while totalCopied < capacity && headIndex < chunks.count {
+            let chunk = chunks[headIndex]
+            let available = chunk.count - offset
+            let count = min(capacity - totalCopied, available)
+            let start = chunk.startIndex + offset
+            chunk.copyBytes(
+                to: UnsafeMutableRawBufferPointer(start: buffer.advanced(by: totalCopied), count: count),
+                from: start..<(start + count)
+            )
+            totalCopied += count
+            offset += count
+            queuedBytes -= count
+            if offset == chunk.count {
+                headIndex += 1
+                offset = 0
+            }
+        }
+        if headIndex == chunks.count {
+            chunks.removeAll(keepingCapacity: true)
+            headIndex = 0
+        } else if headIndex >= 8 {
+            chunks.removeFirst(headIndex)
+            headIndex = 0
+        }
+        let shouldReadMore = !ended && !receiveInFlight && queuedBytes < Self.maxQueuedBytes
         condition.unlock()
-        if drained { queue.async { self.receive() } }
-        return Int32(count)
+        if shouldReadMore { queue.async { self.receive() } }
+        return Int32(totalCopied)
     }
 }

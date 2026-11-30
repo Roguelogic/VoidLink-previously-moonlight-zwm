@@ -29,6 +29,7 @@
 #import "ConnectionHelper.h"
 #import "LocalizationHelper.h"
 #import "Plot.h"
+#import "PyroWaveDecoder.h"
 #if !TARGET_OS_TV
 #import "CustomEdgeSlideGestureRecognizer.h"
 #endif
@@ -1127,7 +1128,8 @@ static NSMutableSet* hostList;
 #endif
     
     int bitrateKbps = streamSettings.bitrate.intValue;
-    _streamConfig.bitRate = _streamConfig.usesUSBStreamTunnel ? MIN(bitrateKbps, USBStreamMaxBitrateKbps) : bitrateKbps;
+    BOOL skipUsbBitrateClamp = (streamSettings.preferredCodec == TemporarySettingsCodecPreferencePyrowave && [PyroWaveDecoder isSupported]);
+    _streamConfig.bitRate = (_streamConfig.usesUSBStreamTunnel && !skipUsbBitrateClamp) ? MIN(bitrateKbps, USBStreamMaxBitrateKbps) : bitrateKbps;
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     _streamConfig.redirectMic = streamSettings.redirectMic;
@@ -1174,6 +1176,7 @@ static NSMutableSet* hostList;
     Connection.useSystemAudioEngine = streamSettings.audioConfig.intValue == AudioConfigStereo;
     
     bool sdrPerformanceWorkaround = false;
+    bool proresHdrEnabled = streamSettings.enableHdr && (AVPlayer.availableHDRModes & AVPlayerHDRModeHDR10) != 0;
     switch (streamSettings.preferredCodec) {
         case TemporarySettingsCodecPreferenceAv1:
 #if defined(__IPHONE_16_0) || defined(__TVOS_16_0)
@@ -1189,7 +1192,54 @@ static NSMutableSet* hostList;
             }
 #endif
             // Fall-through
-            
+
+        case TemporarySettingsCodecPreferenceProresProxy:
+        case TemporarySettingsCodecPreferenceProresLT:
+        case TemporarySettingsCodecPreferenceProres422:
+        case TemporarySettingsCodecPreferenceProres4444:
+            if (streamSettings.preferredCodec == TemporarySettingsCodecPreferenceProresProxy &&
+                VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes422Proxy)) {
+                _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_422_PROXY;
+                if (proresHdrEnabled) {
+                    _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_422_PROXY_HDR;
+                }
+            } else if (streamSettings.preferredCodec == TemporarySettingsCodecPreferenceProresLT &&
+                       VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes422LT)) {
+                _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_422_LT;
+                if (proresHdrEnabled) {
+                    _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_422_LT_HDR;
+                }
+            } else if (streamSettings.preferredCodec == TemporarySettingsCodecPreferenceProres422 &&
+                       VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes422)) {
+                _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_422;
+                if (proresHdrEnabled) {
+                    _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_422_HDR;
+                }
+            } else if (streamSettings.preferredCodec == TemporarySettingsCodecPreferenceProres4444 &&
+                       VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes4444)) {
+                _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_4444;
+                if (proresHdrEnabled) {
+                    _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PRORES_4444_HDR;
+                }
+            }
+            // Fall-through to HEVC/H.264 for Wi-Fi or hosts without ProRes
+
+        case TemporarySettingsCodecPreferencePyrowave:
+            if ([PyroWaveDecoder isSupported]) {
+                if (streamSettings.enableYUV444) {
+                    _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PYROWAVE_444 | VIDEO_FORMAT_PYROWAVE;
+                    if (proresHdrEnabled) {
+                        _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PYROWAVE_HDR10_444 | VIDEO_FORMAT_PYROWAVE_HDR10;
+                    }
+                } else {
+                    _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PYROWAVE;
+                    if (proresHdrEnabled) {
+                        _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_PYROWAVE_HDR10;
+                    }
+                }
+            }
+            // Fall-through to HEVC/H.264 for hosts without PyroWave
+
         case TemporarySettingsCodecPreferenceAuto:
         case TemporarySettingsCodecPreferenceHevc:
             if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
@@ -1246,7 +1296,7 @@ static NSMutableSet* hostList;
 
 - (NSInteger)requestForBitrate:(NSInteger)bitrateKbps{
     TemporaryHost *host = launchedApp.host;
-    if (host.usesUSBStreamTunnel) {
+    if (host.usesUSBStreamTunnel && (_streamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) == 0) {
         bitrateKbps = MIN(bitrateKbps, (NSInteger)USBStreamMaxBitrateKbps);
     }
     HttpManager* hMan = [[HttpManager alloc] initWithHost:host];

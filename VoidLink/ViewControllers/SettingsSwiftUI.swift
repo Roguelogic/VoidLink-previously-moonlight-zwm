@@ -11,6 +11,7 @@ import Combine
 import CoreMotion
 #endif
 import GameController
+import Metal
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -1124,6 +1125,20 @@ private enum VideoCodec: Int {
     case h264 = 1
     case hevc = 2
     case av1 = 3
+    case proresProxy = 4
+    case proresLT = 5
+    case prores422 = 6
+    case prores4444 = 7
+    case pyrowave = 8
+
+    var isProRes: Bool {
+        switch self {
+        case .proresProxy, .proresLT, .prores422, .prores4444:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 // MARK: Motion Control
@@ -2426,7 +2441,33 @@ final class SettingsSession: NSObject, ObservableObject {
         var options = [SettingsPickerOption(value: VideoCodec.h264.rawValue, title: "H.264".localized)]
         if supportsHEVC { options.append(.init(value: VideoCodec.hevc.rawValue, title: "HEVC".localized)) }
         if supportsAV1 { options.append(.init(value: VideoCodec.av1.rawValue, title: "AV1".localized)) }
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes422Proxy) {
+            options.append(.init(value: VideoCodec.proresProxy.rawValue, title: "PR Proxy"))
+        }
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes422LT) {
+            options.append(.init(value: VideoCodec.proresLT.rawValue, title: "PR LT"))
+        }
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes422) {
+            options.append(.init(value: VideoCodec.prores422.rawValue, title: "PR 422"))
+        }
+        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AppleProRes4444) {
+            options.append(.init(value: VideoCodec.prores4444.rawValue, title: "PR 4444"))
+        }
+        if MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false {
+            options.append(.init(value: VideoCodec.pyrowave.rawValue, title: "PyroWave"))
+        }
         return options
+    }
+
+    var codecText: String {
+        switch VideoCodec(rawValue: itemRegistry.codec.value) {
+        case .proresProxy: return "ProRes 422 Proxy · USB Direct (Wi-Fi → HEVC)"
+        case .proresLT: return "ProRes 422 LT · USB Direct (Wi-Fi → HEVC)"
+        case .prores422: return "ProRes 422 · USB Direct (Wi-Fi → HEVC)"
+        case .prores4444: return "ProRes 4444 (4:4:4) · USB Direct (Wi-Fi → HEVC)"
+        case .pyrowave: return "PyroWave · USB v2 / LAN (fallback → HEVC)"
+        default: return ""
+        }
     }
 
     var framePacingOptions: [SettingsPickerOption<Int>] {
@@ -2532,8 +2573,9 @@ final class SettingsSession: NSObject, ObservableObject {
                     }
                 },
                 options: { $0.codecOptions },
-                distribution: .equal,
+                distribution: .proportionalToContent,
                 isEnabled: { !$0.isStreaming },
+                dynamicText: { $0.codecText },
                 onValueChanged: { session in session.sanitizeState() }
             ),
             toggleItem(
@@ -5626,6 +5668,9 @@ final class SettingsSession: NSObject, ObservableObject {
             if mode == TrackpadGestureMode.pinchDisabled.rawValue || mode == TrackpadGestureMode.ctrlAndScroll.rawValue {
                 itemRegistry.trackpadGestures.value = TrackpadGestureMode.nativeTrackpad.rawValue
             }
+        }
+        if !codecOptions.contains(where: { $0.value == itemRegistry.codec.value }) {
+            itemRegistry.codec.value = supportsHEVC ? VideoCodec.hevc.rawValue : VideoCodec.h264.rawValue
         }
         if itemRegistry.codec.value == VideoCodec.h264.rawValue || !Utils.hdrSupported() { itemRegistry.hdr.value = false }
         if itemRegistry.codec.value == VideoCodec.av1.rawValue {

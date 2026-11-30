@@ -74,8 +74,49 @@ static char FrameInterpolatedKey;
     return self;
 }
 
+- (instancetype)initWithMetalPlanes:(NSArray<id<MTLTexture>> *)planes
+                              width:(size_t)width
+                             height:(size_t)height
+                         colorSpace:(int)colorSpace
+                          fullRange:(BOOL)fullRange
+                              isHdr:(BOOL)isHdr
+                            is10Bit:(BOOL)is10Bit
+                        frameNumber:(int)frameNumber
+                          frameType:(int)frameType
+                                pts:(CMTime)pts
+                       releaseBlock:(void (^)(void))releaseBlock {
+    self = [super init];
+    if (self) {
+        _decodedAt = CACurrentMediaTime();
+        _formatDescExt = nil;
+        _frameNumber = frameNumber;
+        _frameType = frameType;
+        _pixelBuffer = nil;
+        _sampleBuffer = nil;
+        _metalPlanes = planes;
+        _metalWidth = width;
+        _metalHeight = height;
+        _metalColorSpace = colorSpace;
+        _metalFullRange = fullRange;
+        _metalIsHdr = isHdr;
+        _metalIs10Bit = is10Bit;
+        _releaseBlock = [releaseBlock copy];
+        _pts90 = pts;
+        _duration90 = kCMTimeInvalid;
+    }
+    return self;
+}
+
 - (void)dealloc {
     FQLog(LOG_I, @"[%d / %f] Frame dealloc", _frameNumber, CMTimeGetSeconds(_pts90));
+
+    if (_releaseBlock) {
+        _releaseBlock();
+        _releaseBlock = nil;
+    }
+    _metalPlanes = nil;
+    _metalReadyEvent = nil;
+    _metalReadyValue = 0;
 
     if (_formatDesc) {
         CFRelease(_formatDesc);
@@ -147,12 +188,18 @@ static char FrameInterpolatedKey;
     if (_pixelBuffer) {
         return CVPixelBufferGetWidth(_pixelBuffer);
     }
+    if (_metalPlanes) {
+        return _metalWidth;
+    }
     return -1;
 }
 
 - (size_t)height {
     if (_pixelBuffer) {
         return CVPixelBufferGetHeight(_pixelBuffer);
+    }
+    if (_metalPlanes) {
+        return _metalHeight;
     }
     return -1;
 }

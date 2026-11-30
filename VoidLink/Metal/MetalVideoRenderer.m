@@ -128,6 +128,13 @@ static void setCurrentColorSpaceName(NSString *name) {
     id<MTLLibrary> _shaderLibrary;
     id<MTLRenderPipelineState> _videoPipelineState[MAX_VIDEO_PLANES];
     MTLPixelFormat _videoPipelinePixelFormat[MAX_VIDEO_PLANES];
+    id<MTLRenderPipelineState> _pyrowavePipelineState;
+    MTLPixelFormat _pyrowavePipelinePixelFormat;
+    BOOL _pyrowavePipelineIsLinear;
+    BOOL _pyrowavePipelineIs10Bit;
+    BOOL _usingLinearEDR;
+    BOOL _lastIsHdr;
+    BOOL _lastIs10Bit;
     MTLRenderPassDescriptor *_renderPassDescriptor;
     CVMetalTextureCacheRef _textureCache;
     CVMetalTextureRef _cvMetalTextures[MAX_VIDEO_PLANES];
@@ -218,6 +225,8 @@ static void setCurrentColorSpaceName(NSString *name) {
         }
         _videoPipelinePixelFormat[i] = MTLPixelFormatInvalid;
     }
+    _pyrowavePipelineState = nil;
+    _pyrowavePipelinePixelFormat = MTLPixelFormatInvalid;
     
     // Clean up any remaining Metal textures
     for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
@@ -313,16 +322,12 @@ static void setCurrentColorSpaceName(NSString *name) {
         // CAEDRMetadata is only available on iOS 16.0+
         if (@available(iOS 16.0, tvOS 16.0, *)) {
             CVPixelBufferRef imageBuffer = frame.imageBuffer;
+            const float opticalOutputScale = 100.0f;
             if (imageBuffer) {
                 CFDataRef masteringDisplayColorVolume = CVBufferCopyAttachment(imageBuffer, kCVImageBufferMasteringDisplayColorVolumeKey, nil);
                 CFDataRef contentLightLevel = CVBufferCopyAttachment(imageBuffer, kCVImageBufferContentLightLevelInfoKey, nil);
-                
-                // Configure optical output scale (100.0f is standard for HDR10)
-                const float opticalOutputScale = 100.0f;
-                
+
                 if (masteringDisplayColorVolume) {
-                    // This tone-mapper does receive the host's max nits in MDCV when connecting to Windows,
-                    // but I think using this for tone-mapping would break apps not using system calibration (most apps).
                     layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:(__bridge NSData *)masteringDisplayColorVolume
                                                                         contentInfo:contentLightLevel ? (__bridge NSData *)contentLightLevel : nil
                                                                  opticalOutputScale:opticalOutputScale];
@@ -332,16 +337,20 @@ static void setCurrentColorSpaceName(NSString *name) {
                                                                         maxLuminance:1000.0f
                                                                   opticalOutputScale:opticalOutputScale];
                 }
-                
-                // Clean up contentLightLevel if it was created
+
                 if (contentLightLevel) {
                     CFRelease(contentLightLevel);
                 }
-                
-                LogOnce(LOG_I, @"EDRMetadata set to colorspace %@, transfer function %@, %@", 
-                       layer.colorspace, 
-                       frame_trc ? (__bridge NSString *)frame_trc : @"<none>", 
+
+                LogOnce(LOG_I, @"EDRMetadata set to colorspace %@, transfer function %@, %@",
+                       layer.colorspace,
+                       frame_trc ? (__bridge NSString *)frame_trc : @"<none>",
                        layer.EDRMetadata);
+            } else {
+                layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:0.005f
+                                                                    maxLuminance:1000.0f
+                                                              opticalOutputScale:opticalOutputScale];
+                LogOnce(LOG_I, @"EDRMetadata set (default HDR10) to colorspace %@, %@", layer.colorspace, layer.EDRMetadata);
             }
         } else {
             LogOnce(LOG_I, @"EDRMetadata not available on iOS < 16.0, colorspace %@, transfer function %@", 
@@ -360,6 +369,11 @@ static void setCurrentColorSpaceName(NSString *name) {
 #endif
 
 - (int)getFrameColorspaceAndRange:(Frame *)frame isFullRange:(BOOL *)isFullRange {
+    if (frame.metalPlanes.count == 3) {
+        *isFullRange = frame.metalFullRange;
+        return frame.metalColorSpace;
+    }
+
     CFDictionaryRef ext = [frame getFormatDescExtensions];
 
     // FQLog(LOG_I, @"%@", ext);
@@ -388,9 +402,13 @@ static void setCurrentColorSpaceName(NSString *name) {
 }
 
 - (BOOL)updateColorSpaceForFrame:(Frame *)frame toLayer:(CAMetalLayer *)layer layerDidChange:(BOOL *)layerDidChange {
+    BOOL isMetalPlanes = (frame.metalPlanes.count == 3);
+    BOOL frameIsHdr = isMetalPlanes ? frame.metalIsHdr : NO;
+    BOOL frameIs10Bit = isMetalPlanes ? frame.metalIs10Bit : NO;
     BOOL fullRange = NO;
     int colorspace = [self getFrameColorspaceAndRange:frame isFullRange:&fullRange];
-    if (colorspace != _lastColorSpace || fullRange != _lastFullRange) {
+    if (colorspace != _lastColorSpace || fullRange != _lastFullRange ||
+        (isMetalPlanes && (frameIsHdr != _lastIsHdr || frameIs10Bit != _lastIs10Bit))) {
         // Clean up any pending textures before colorspace change
         for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
             if (_cvMetalTextures[i]) {
@@ -405,6 +423,7 @@ static void setCurrentColorSpaceName(NSString *name) {
         CGColorSpaceRef newColorSpace = nil;
         MTLPixelFormat newPixelFormat = layer.pixelFormat;
         BOOL isHDR = NO;
+        _usingLinearEDR = NO;
         struct ParamBuffer paramBuffer;
 
         switch (colorspace) {
@@ -414,18 +433,24 @@ static void setCurrentColorSpaceName(NSString *name) {
                 paramBuffer.cscParams = (fullRange ? k_CscParams_Bt709Full : k_CscParams_Bt709Lim);
                 break;
             case COLORSPACE_REC_2020: {
-                // Frames without a format description (e.g. produced for the AVSB
-                // backend) must not crash us here
-                CFDictionaryRef ext = [frame getFormatDescExtensions];
-                CFStringRef frame_trc = ext ? CFDictionaryGetValue(ext, kCVImageBufferTransferFunctionKey) : NULL;
-                if (frame_trc && CFEqual(frame_trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) {
-                    isHDR = YES;
+                if (isMetalPlanes) {
+                    isHDR = frameIsHdr;
                     newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
                     newPixelFormat = _nonFullHdrPixelFormat;
                 } else {
-                    // SDR 2020, I'm not sure it's possible to stream this though
-                    newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
-                    newPixelFormat = _nonFullHdrPixelFormat;
+                    // Frames without a format description (e.g. produced for the AVSB
+                    // backend) must not crash us here
+                    CFDictionaryRef ext = [frame getFormatDescExtensions];
+                    CFStringRef frame_trc = ext ? CFDictionaryGetValue(ext, kCVImageBufferTransferFunctionKey) : NULL;
+                    if (frame_trc && CFEqual(frame_trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) {
+                        isHDR = YES;
+                        newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
+                        newPixelFormat = _nonFullHdrPixelFormat;
+                    } else {
+                        // SDR 2020, I'm not sure it's possible to stream this though
+                        newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
+                        newPixelFormat = _nonFullHdrPixelFormat;
+                    }
                 }
                 if (isHDR) {
                     paramBuffer.cscParams = (fullRange ? k_CscParams_Bt2020Full_10bit : k_CscParams_Bt2020Lim_10bit);
@@ -474,6 +499,7 @@ static void setCurrentColorSpaceName(NSString *name) {
             if (@available(iOS 16.0, tvOS 16.0, *)) {
                 canUseEDR = useEDR && [CAEDRMetadata isAvailable] && _hdrEnabled && isHDR;
             }
+            _usingLinearEDR = canUseEDR;
             if (canUseEDR) {
                 [self applyEDRFromFrame:frame withColorspace:colorspace toLayer:layer];
             } else {
@@ -506,6 +532,8 @@ static void setCurrentColorSpaceName(NSString *name) {
 
         _lastColorSpace = colorspace;
         _lastFullRange = fullRange;
+        _lastIsHdr = frameIsHdr;
+        _lastIs10Bit = frameIs10Bit;
     }
     
     
@@ -582,274 +610,327 @@ static void setCurrentColorSpaceName(NSString *name) {
 
 - (void)renderFrame:(Frame *)frame toLayer:(CAMetalLayer *)layer {
     @autoreleasepool {
-        if (self.isStopping) {
-            Log(LOG_I, @"[MetalVideoRenderer] isStopping");
-            return;
-        }
-
-        // Handle changes to the frame's colorspace from last time we rendered
-        BOOL layerDidChange = NO;
-        if (![self updateColorSpaceForFrame:frame toLayer:layer layerDidChange:&layerDidChange]) {
-            return;
-        }
-
-        // Handle changes to the video size or drawable size
-        if (![self updateVideoRegionSizeForFrame:frame toLayer:layer]) {
-            return;
-        }
-
-        FQLog(LOG_I, @"[%d / %.3f ms] Metal frame rendering", frame.frameNumber, frame.pts);
-
-        CVPixelBufferRef imageBuffer = frame.imageBuffer;
-        if (!imageBuffer) {
-            Log(LOG_W, @"Frame imageBuffer is NULL, skipping render");
-            return;
-        }
-
-        size_t planes = CVPixelBufferGetPlaneCount(imageBuffer);
-
-        // For packed formats like BGRA, plane count is 0 but we treat it as 1 plane
-        OSType pixelFormatType = CVPixelBufferGetPixelFormatType(imageBuffer);
-        BOOL isPackedFormat = (pixelFormatType == kCVPixelFormatType_32BGRA ||
-                               pixelFormatType == kCVPixelFormatType_32ARGB);
-        if (isPackedFormat) {
-            planes = 1;  // Treat packed formats as single plane
-        }
-
-        assert(planes <= MAX_VIDEO_PLANES);
-
-        if (layerDidChange && frame.frameNumber > 1) {
-            Log(LOG_I, @"Metal frame changed layer's colorspace and/or pixel format");
-            // Invalidate all pipeline states since pixel format affects all of them
-            for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
-                if (_videoPipelineState[i]) {
-                    _videoPipelineState[i] = nil;
-                }
-                _videoPipelinePixelFormat[i] = MTLPixelFormatInvalid;
-            }
-        }
-
-        // Get the next drawable early to get its pixel format
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        if (!drawable) {
-            Log(LOG_E, @"Failed to get nextDrawable");
-            return;
-        }
-
-        // Get the framebuffer pixel format for pipeline creation
-        MTLPixelFormat framebufferPixelFormat = drawable.texture.pixelFormat;
-
-        // Check if we need to recreate pipeline state due to pixel format change
-        if (!_videoPipelineState[planes] || _videoPipelinePixelFormat[planes] != framebufferPixelFormat) {
-            if (_videoPipelineState[planes]) {
-                Log(LOG_I, @"Recreating pipeline state for %zu planes due to pixel format change: %lu -> %lu",
-                    planes, (unsigned long)_videoPipelinePixelFormat[planes], (unsigned long)framebufferPixelFormat);
-            }
-            MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
-            id<MTLLibrary> defaultLibrary = [_device newDefaultLibrary];
-
-            // RGB shaders
-            id<MTLFunction> vertexVsDraw = [defaultLibrary newFunctionWithName:@"vs_draw"];
-
-            // linear shaders
-            id<MTLFunction> yuvToLinear = [defaultLibrary newFunctionWithName:@"yuvToLinear"];
-
-            // Determine if this is 10-bit based on the input CVPixelBuffer format, not the output framebuffer format
-            // pixelFormatType is already declared above
-            BOOL is10BitInput = (pixelFormatType == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
-                                 pixelFormatType == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
-                                 pixelFormatType == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-                                 pixelFormatType == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange);
-
-            NSString *fragmentShaderName;
-            if (isPackedFormat) {
-                // BGRA/ARGB packed formats don't need color space conversion
-                fragmentShaderName = @"ps_draw_bgra";
-            } else if (planes == 2) {
-                fragmentShaderName = is10BitInput ? @"ps_draw_biplanar_10bit" : @"ps_draw_biplanar_8bit";
-            } else {
-                fragmentShaderName = is10BitInput ? @"ps_draw_triplanar_10bit" : @"ps_draw_triplanar_8bit";
-            }
-
-            Log(LOG_I, @"DEBUG: CVPixelBuffer format: 0x%X, planes: %zu, is10BitInput: %d, shader: %@, framebuffer format: %lu",
-                pixelFormatType, planes, is10BitInput, fragmentShaderName, (unsigned long)framebufferPixelFormat);
-
-            pipelineDesc.colorAttachments[0].pixelFormat = framebufferPixelFormat;
-            pipelineDesc.vertexBuffers[0].mutability = MTLMutabilityImmutable;
-            
-            Log(LOG_I, @"Creating Metal pipeline state for %zu planes with pixel format %lu",
-                planes, (unsigned long)framebufferPixelFormat);
-
-            if (framebufferPixelFormat == MTLPixelFormatRGBA16Float) {
-                // 4:2:0 or 4:4:4 YUV -> BT.2020 RGB -> linear float
-                pipelineDesc.vertexFunction = vertexVsDraw;
-                pipelineDesc.fragmentFunction = yuvToLinear;
-            } else {
-                // 4:2:0 or 4:4:4 YUV -> BT.2020 RGB
-                pipelineDesc.vertexFunction = vertexVsDraw;
-                pipelineDesc.fragmentFunction = [defaultLibrary newFunctionWithName:fragmentShaderName];
-            }
-
-            NSError *error = nil;
-            _videoPipelineState[planes] = [_device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
-            if (!_videoPipelineState[planes]) {
-                Log(LOG_E, @"Failed to create video pipeline state: %@", error);
+        BOOL submitted = NO;
+        BOOL isMetalPlanes = NO;
+        @try {
+            if (self.isStopping) {
+                Log(LOG_I, @"[MetalVideoRenderer] isStopping");
                 return;
             }
 
-            // Store the pixel format this pipeline state was created for
-            _videoPipelinePixelFormat[planes] = framebufferPixelFormat;
-        }
-
-        if (isPackedFormat) {
-            // Handle packed BGRA format - iOS/macOS uses BGRA internally
-            // Check if the pixel buffer has IOSurface backing
-            CFTypeRef ioSurface = CVPixelBufferGetIOSurface(imageBuffer);
-            if (!ioSurface) {
-                Log(LOG_E, @"CVPixelBuffer does not have IOSurface backing - cannot create Metal texture");
+            // Handle changes to the frame's colorspace from last time we rendered
+            BOOL layerDidChange = NO;
+            if (![self updateColorSpaceForFrame:frame toLayer:layer layerDidChange:&layerDidChange]) {
                 return;
             }
 
-            CVReturn err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
-                                                                     _textureCache,
-                                                                     imageBuffer,
-                                                                     NULL,
-                                                                     MTLPixelFormatBGRA8Unorm,
-                                                                     CVPixelBufferGetWidth(imageBuffer),
-                                                                     CVPixelBufferGetHeight(imageBuffer),
-                                                                     0,  // planeIndex must be 0 for non-planar
-                                                                     &_cvMetalTextures[0]);
-            if (err != kCVReturnSuccess) {
-                Log(LOG_E, @"CVMetalTextureCacheCreateTextureFromImage() failed for BGRA: %d", err);
-                Log(LOG_E, @"PixelBuffer info - format: 0x%X, width: %zu, height: %zu, IOSurface: %p",
-                    pixelFormatType,
-                    CVPixelBufferGetWidth(imageBuffer),
-                    CVPixelBufferGetHeight(imageBuffer),
-                    ioSurface);
+            // Handle changes to the video size or drawable size
+            if (![self updateVideoRegionSizeForFrame:frame toLayer:layer]) {
                 return;
-            } else {
-                id<MTLTexture> texture = CVMetalTextureGetTexture(_cvMetalTextures[0]);
-                Log(LOG_I, @"DEBUG: Created BGRA texture: format=%lu, width=%zu, height=%zu",
-                    (unsigned long)MTLPixelFormatBGRA8Unorm,
-                    CVPixelBufferGetWidth(imageBuffer),
-                    CVPixelBufferGetHeight(imageBuffer));
             }
-        } else {
-            // Handle planar YUV formats
-            size_t actualPlanes = CVPixelBufferGetPlaneCount(imageBuffer);
-            for (size_t i = 0; i < actualPlanes; i++) {
-                MTLPixelFormat fmt;
 
-                switch (CVPixelBufferGetPixelFormatType(imageBuffer)) {
-                    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
-                    case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
-                    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
-                    case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
-                        fmt = (i == 0) ? MTLPixelFormatR8Unorm : MTLPixelFormatRG8Unorm;
-                        break;
+            FQLog(LOG_I, @"[%d / %.3f ms] Metal frame rendering", frame.frameNumber, frame.pts);
 
-                    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
-                    case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
-                    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
-                    case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
-                        fmt = (i == 0) ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm;
-                        break;
+            isMetalPlanes = (frame.metalPlanes.count == 3);
+            CVPixelBufferRef imageBuffer = NULL;
+            size_t planes = 0;
+            OSType pixelFormatType = 0;
+            BOOL isPackedFormat = NO;
 
-                    default:
-                        Log(LOG_E, @"Unknown pixel format: %@", CVPixelBufferGetPixelFormatType(imageBuffer));
-                        return;
-                }
-
-                CVReturn err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
-                                                                         _textureCache,
-                                                                         imageBuffer,
-                                                                         NULL,
-                                                                         fmt,
-                                                                         CVPixelBufferGetWidthOfPlane(imageBuffer, i),
-                                                                         CVPixelBufferGetHeightOfPlane(imageBuffer, i),
-                                                                         i,
-                                                                         &_cvMetalTextures[i]);
-                if (err != kCVReturnSuccess) {
-                    Log(LOG_E, @"CVMetalTextureCacheCreateTextureFromImage() failed: %d", err);
+            if (!isMetalPlanes) {
+                imageBuffer = frame.imageBuffer;
+                if (!imageBuffer) {
+                    Log(LOG_W, @"Frame imageBuffer is NULL, skipping render");
                     return;
                 }
+
+                planes = CVPixelBufferGetPlaneCount(imageBuffer);
+                pixelFormatType = CVPixelBufferGetPixelFormatType(imageBuffer);
+                isPackedFormat = (pixelFormatType == kCVPixelFormatType_32BGRA ||
+                                  pixelFormatType == kCVPixelFormatType_32ARGB);
+                if (isPackedFormat) {
+                    planes = 1;
+                }
+
+                assert(planes <= MAX_VIDEO_PLANES);
             }
-        }
 
-        _renderPassDescriptor.colorAttachments[0].texture = drawable.texture;
-
-        id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
-        id<MTLRenderCommandEncoder> renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:_renderPassDescriptor];
-
-        [renderEncoder setRenderPipelineState:_videoPipelineState[planes]];
-
-        if (isPackedFormat) {
-            // For packed formats, we only have one texture
-            [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(_cvMetalTextures[0]) atIndex:0];
-        } else {
-            // For planar formats, set multiple textures
-            size_t actualPlanes = CVPixelBufferGetPlaneCount(imageBuffer);
-            for (size_t i = 0; i < actualPlanes; i++) {
-                [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(_cvMetalTextures[i]) atIndex:i];
+            if (layerDidChange && frame.frameNumber > 1) {
+                Log(LOG_I, @"Metal frame changed layer's colorspace and/or pixel format");
+                // Invalidate all pipeline states since pixel format affects all of them
+                for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
+                    if (_videoPipelineState[i]) {
+                        _videoPipelineState[i] = nil;
+                    }
+                    _videoPipelinePixelFormat[i] = MTLPixelFormatInvalid;
+                }
+                _pyrowavePipelineState = nil;
+                _pyrowavePipelinePixelFormat = MTLPixelFormatInvalid;
             }
-        }
 
-        [renderEncoder setVertexBuffer:_VideoVertexBuffer offset:0 atIndex:0];
-
-        // Only set CSC params buffer for YUV formats that need color space conversion
-        if (!isPackedFormat) {
-            [renderEncoder setFragmentBuffer:_CscParamsBuffer offset:0 atIndex:0];
-        }
-#if !TARGET_OS_TV
-        if (layer.pixelFormat == MTLPixelFormatRGBA16Float) {
-            [self pollCurrentEDRHeadroom];
-            [renderEncoder setFragmentBytes:&_currentEDRHeadroom length:sizeof(float) atIndex:1];
-        }
-#endif
-        [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
-        [renderEncoder endEncoding];
-
-        __block MetalVideoRenderer *strongSelf = self;
-#if !TARGET_OS_SIMULATOR
-        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-            if (strongSelf.lastPresented > 0.0f) {
-                CFTimeInterval frametime = d.presentedTime - strongSelf.lastPresented;
-                [[ImGuiPlots sharedInstance] observeFloat:PLOT_FRAMETIME value:(frametime * 1000.0)];
+            // Get the next drawable early to get its pixel format
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            if (!drawable) {
+                Log(LOG_E, @"Failed to get nextDrawable");
+                return;
             }
-            strongSelf.lastPresented = d.presentedTime;
-        }];
-#endif
 
-        // signal semaphore, compute GPU time average, and clear textures
-        __block dispatch_semaphore_t block_semaphore = _inFlightSemaphore;
-        __block size_t texturesToClean = isPackedFormat ? 1 : CVPixelBufferGetPlaneCount(imageBuffer);
-        [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-            dispatch_semaphore_signal(block_semaphore);
+            // Get the framebuffer pixel format for pipeline creation
+            MTLPixelFormat framebufferPixelFormat = drawable.texture.pixelFormat;
+            id<MTLRenderPipelineState> activePipelineState = nil;
 
-            const CFTimeInterval GPUTime = cb.GPUEndTime - cb.GPUStartTime;
-            const double alpha = 0.25f;
-            self->_averageGPUTime = (GPUTime * alpha) + (self->_averageGPUTime * (1.0 - alpha));
+            if (isMetalPlanes) {
+                BOOL useLinear = (framebufferPixelFormat == MTLPixelFormatRGBA16Float && _usingLinearEDR);
+                BOOL is10Bit = frame.metalIs10Bit;
+                if (!_pyrowavePipelineState ||
+                    _pyrowavePipelinePixelFormat != framebufferPixelFormat ||
+                    _pyrowavePipelineIsLinear != useLinear ||
+                    _pyrowavePipelineIs10Bit != is10Bit) {
+                    MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
+                    id<MTLLibrary> defaultLibrary = [_device newDefaultLibrary];
+                    NSString *fragName = useLinear ? @"yuvToLinearTriplanar"
+                                                   : (is10Bit ? @"ps_draw_triplanar_10bit" : @"ps_draw_triplanar_8bit");
+                    pipelineDesc.colorAttachments[0].pixelFormat = framebufferPixelFormat;
+                    pipelineDesc.vertexBuffers[0].mutability = MTLMutabilityImmutable;
+                    pipelineDesc.vertexFunction = [defaultLibrary newFunctionWithName:@"vs_draw"];
+                    pipelineDesc.fragmentFunction = [defaultLibrary newFunctionWithName:fragName];
+                    NSError *error = nil;
+                    _pyrowavePipelineState = [_device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+                    if (!_pyrowavePipelineState) {
+                        Log(LOG_E, @"Failed to create PyroWave pipeline state (%@): %@", fragName, error);
+                        return;
+                    }
+                    _pyrowavePipelinePixelFormat = framebufferPixelFormat;
+                    _pyrowavePipelineIsLinear = useLinear;
+                    _pyrowavePipelineIs10Bit = is10Bit;
+                }
+                activePipelineState = _pyrowavePipelineState;
+            } else {
+                // Check if we need to recreate pipeline state due to pixel format change
+                if (!_videoPipelineState[planes] || _videoPipelinePixelFormat[planes] != framebufferPixelFormat) {
+                    if (_videoPipelineState[planes]) {
+                        Log(LOG_I, @"Recreating pipeline state for %zu planes due to pixel format change: %lu -> %lu",
+                            planes, (unsigned long)_videoPipelinePixelFormat[planes], (unsigned long)framebufferPixelFormat);
+                    }
+                    MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
+                    id<MTLLibrary> defaultLibrary = [_device newDefaultLibrary];
 
-            // Free textures after completion of rendering
-            for (size_t i = 0; i < texturesToClean; i++) {
-                if (self->_cvMetalTextures[i]) {
-                    CFRelease(self->_cvMetalTextures[i]);
-                    self->_cvMetalTextures[i] = NULL;
+                    id<MTLFunction> vertexVsDraw = [defaultLibrary newFunctionWithName:@"vs_draw"];
+                    id<MTLFunction> yuvToLinear = [defaultLibrary newFunctionWithName:@"yuvToLinear"];
+
+                    BOOL is10BitInput = (pixelFormatType == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
+                                         pixelFormatType == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange ||
+                                         pixelFormatType == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
+                                         pixelFormatType == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                                         pixelFormatType == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange ||
+                                         pixelFormatType == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange);
+
+                    NSString *fragmentShaderName;
+                    if (isPackedFormat) {
+                        fragmentShaderName = @"ps_draw_bgra";
+                    } else if (planes == 2) {
+                        fragmentShaderName = is10BitInput ? @"ps_draw_biplanar_10bit" : @"ps_draw_biplanar_8bit";
+                    } else {
+                        fragmentShaderName = is10BitInput ? @"ps_draw_triplanar_10bit" : @"ps_draw_triplanar_8bit";
+                    }
+
+                    pipelineDesc.colorAttachments[0].pixelFormat = framebufferPixelFormat;
+                    pipelineDesc.vertexBuffers[0].mutability = MTLMutabilityImmutable;
+
+                    if (framebufferPixelFormat == MTLPixelFormatRGBA16Float) {
+                        pipelineDesc.vertexFunction = vertexVsDraw;
+                        pipelineDesc.fragmentFunction = yuvToLinear;
+                    } else {
+                        pipelineDesc.vertexFunction = vertexVsDraw;
+                        pipelineDesc.fragmentFunction = [defaultLibrary newFunctionWithName:fragmentShaderName];
+                    }
+
+                    NSError *error = nil;
+                    _videoPipelineState[planes] = [_device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+                    if (!_videoPipelineState[planes]) {
+                        Log(LOG_E, @"Failed to create video pipeline state: %@", error);
+                        return;
+                    }
+
+                    _videoPipelinePixelFormat[planes] = framebufferPixelFormat;
+                }
+                activePipelineState = _videoPipelineState[planes];
+
+                if (isPackedFormat) {
+                    CFTypeRef ioSurface = CVPixelBufferGetIOSurface(imageBuffer);
+                    if (!ioSurface) {
+                        Log(LOG_E, @"CVPixelBuffer does not have IOSurface backing - cannot create Metal texture");
+                        return;
+                    }
+
+                    CVReturn err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+                                                                             _textureCache,
+                                                                             imageBuffer,
+                                                                             NULL,
+                                                                             MTLPixelFormatBGRA8Unorm,
+                                                                             CVPixelBufferGetWidth(imageBuffer),
+                                                                             CVPixelBufferGetHeight(imageBuffer),
+                                                                             0,
+                                                                             &_cvMetalTextures[0]);
+                    if (err != kCVReturnSuccess) {
+                        Log(LOG_E, @"CVMetalTextureCacheCreateTextureFromImage() failed for BGRA: %d", err);
+                        return;
+                    }
+                } else {
+                    size_t actualPlanes = CVPixelBufferGetPlaneCount(imageBuffer);
+                    for (size_t i = 0; i < actualPlanes; i++) {
+                        MTLPixelFormat fmt;
+
+                        switch (CVPixelBufferGetPixelFormatType(imageBuffer)) {
+                            case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+                            case kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange:
+                            case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+                            case kCVPixelFormatType_444YpCbCr8BiPlanarFullRange:
+                                fmt = (i == 0) ? MTLPixelFormatR8Unorm : MTLPixelFormatRG8Unorm;
+                                break;
+
+                            case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+                            case kCVPixelFormatType_422YpCbCr10BiPlanarFullRange:
+                            case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+                            case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+                            case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange:
+                            case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange:
+                                fmt = (i == 0) ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm;
+                                break;
+
+                            default:
+                                Log(LOG_E, @"Unknown pixel format: 0x%08x", (unsigned int)CVPixelBufferGetPixelFormatType(imageBuffer));
+                                return;
+                        }
+
+                        CVReturn err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+                                                                                 _textureCache,
+                                                                                 imageBuffer,
+                                                                                 NULL,
+                                                                                 fmt,
+                                                                                 CVPixelBufferGetWidthOfPlane(imageBuffer, i),
+                                                                                 CVPixelBufferGetHeightOfPlane(imageBuffer, i),
+                                                                                 i,
+                                                                                 &_cvMetalTextures[i]);
+                        if (err != kCVReturnSuccess) {
+                            Log(LOG_E, @"CVMetalTextureCacheCreateTextureFromImage() failed: %d", err);
+                            return;
+                        }
+                    }
                 }
             }
 
-            CVMetalTextureCacheFlush(self->_textureCache, 0);
-        }];
+            _renderPassDescriptor.colorAttachments[0].texture = drawable.texture;
 
-#if TARGET_OS_SIMULATOR
-        [commandBuffer presentDrawable:drawable];
-#else
-        // present for a minimum duration for best frame pacing
-        [commandBuffer presentDrawable:drawable afterMinimumDuration:1.0f / _framerate];
+            id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
+            if (!commandBuffer) {
+                Log(LOG_E, @"Failed to create Metal command buffer");
+                return;
+            }
+            if (isMetalPlanes && frame.metalReadyEvent && frame.metalReadyValue > 0 &&
+                frame.metalReadyEvent.signaledValue < frame.metalReadyValue) {
+                [commandBuffer encodeWaitForEvent:frame.metalReadyEvent value:frame.metalReadyValue];
+            }
+            id<MTLRenderCommandEncoder> renderEncoder = [commandBuffer renderCommandEncoderWithDescriptor:_renderPassDescriptor];
+            if (!renderEncoder) {
+                Log(LOG_E, @"Failed to create Metal render encoder");
+                return;
+            }
+
+            [renderEncoder setRenderPipelineState:activePipelineState];
+
+            if (isMetalPlanes) {
+                for (NSUInteger i = 0; i < 3; i++) {
+                    [renderEncoder setFragmentTexture:frame.metalPlanes[i] atIndex:i];
+                }
+            } else if (isPackedFormat) {
+                // For packed formats, we only have one texture
+                [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(_cvMetalTextures[0]) atIndex:0];
+            } else {
+                // For planar formats, set multiple textures
+                size_t actualPlanes = CVPixelBufferGetPlaneCount(imageBuffer);
+                for (size_t i = 0; i < actualPlanes; i++) {
+                    [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(_cvMetalTextures[i]) atIndex:i];
+                }
+            }
+
+            [renderEncoder setVertexBuffer:_VideoVertexBuffer offset:0 atIndex:0];
+
+            // Only set CSC params buffer for YUV formats that need color space conversion
+            if (!isPackedFormat) {
+                [renderEncoder setFragmentBuffer:_CscParamsBuffer offset:0 atIndex:0];
+            }
+#if !TARGET_OS_TV
+            if (layer.pixelFormat == MTLPixelFormatRGBA16Float) {
+                [self pollCurrentEDRHeadroom];
+                [renderEncoder setFragmentBytes:&_currentEDRHeadroom length:sizeof(float) atIndex:1];
+            }
+#endif
+            [renderEncoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [renderEncoder endEncoding];
+
+            __block MetalVideoRenderer *strongSelf = self;
+#if !TARGET_OS_SIMULATOR
+            [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+                if (strongSelf.lastPresented > 0.0f) {
+                    CFTimeInterval frametime = d.presentedTime - strongSelf.lastPresented;
+                    [[ImGuiPlots sharedInstance] observeFloat:PLOT_FRAMETIME value:(frametime * 1000.0)];
+                }
+                strongSelf.lastPresented = d.presentedTime;
+            }];
 #endif
 
-        [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
+            // signal semaphore, compute GPU time average, and clear textures
+            __block dispatch_semaphore_t block_semaphore = _inFlightSemaphore;
+            __block size_t texturesToClean = isMetalPlanes ? 0 : (isPackedFormat ? 1 : CVPixelBufferGetPlaneCount(imageBuffer));
+            [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                (void)frame;
+                dispatch_semaphore_signal(block_semaphore);
+
+                const CFTimeInterval GPUTime = cb.GPUEndTime - cb.GPUStartTime;
+                if (GPUTime > 0.0 && GPUTime < 1.0) {
+                    const double alpha = 0.25f;
+                    self.averageGPUTime = (GPUTime * alpha) + (self.averageGPUTime * (1.0 - alpha));
+                }
+
+                // Free textures after completion of rendering
+                for (size_t i = 0; i < texturesToClean; i++) {
+                    if (self->_cvMetalTextures[i]) {
+                        CFRelease(self->_cvMetalTextures[i]);
+                        self->_cvMetalTextures[i] = NULL;
+                    }
+                }
+
+                if (texturesToClean > 0) {
+                    CVMetalTextureCacheFlush(self->_textureCache, 0);
+                }
+            }];
+
+#if TARGET_OS_SIMULATOR
+            [commandBuffer presentDrawable:drawable];
+#else
+            // present for a minimum duration for best frame pacing
+            [commandBuffer presentDrawable:drawable afterMinimumDuration:1.0f / _framerate];
+#endif
+
+            submitted = YES;
+            [commandBuffer commit];
+            if (!isMetalPlanes) {
+                [commandBuffer waitUntilCompleted];
+            }
+        } @finally {
+            if (!submitted) {
+                if (!isMetalPlanes) {
+                    for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
+                        if (_cvMetalTextures[i]) {
+                            CFRelease(_cvMetalTextures[i]);
+                            _cvMetalTextures[i] = NULL;
+                        }
+                    }
+                }
+                dispatch_semaphore_signal(_inFlightSemaphore);
+            }
+        }
     }
 }
 
@@ -899,6 +980,8 @@ static void setCurrentColorSpaceName(NSString *name) {
             }
             _videoPipelinePixelFormat[i] = MTLPixelFormatInvalid;
         }
+        _pyrowavePipelineState = nil;
+        _pyrowavePipelinePixelFormat = MTLPixelFormatInvalid;
     }
 }
 

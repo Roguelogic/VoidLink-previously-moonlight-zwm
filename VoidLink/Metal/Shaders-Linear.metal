@@ -120,3 +120,28 @@ fragment float4 yuvToLinear(Vertex v [[ stage_in ]],
 
     return float4(linear_rgb, 1.0f);
 }
+
+fragment float4 yuvToLinearTriplanar(Vertex v [[ stage_in ]],
+                                     constant CscParams &cscParams [[ buffer(0) ]],
+                                     constant float &edrHeadroom [[ buffer(1) ]],
+                                     texture2d<float> luminancePlane [[ texture(0) ]],
+                                     texture2d<float> chrominancePlaneU [[ texture(1) ]],
+                                     texture2d<float> chrominancePlaneV [[ texture(2) ]])
+{
+    float3 yuv_hardware_normalized = float3(luminancePlane.sample(s, v.texCoords).r,
+                                            chrominancePlaneU.sample(s, v.texCoords).r,
+                                            chrominancePlaneV.sample(s, v.texCoords).r);
+
+    // PyroWave preserves P010 ('x420' / v10 << 6) normalized R16Unorm values end-to-end.
+    float3 yuv_10bit = (yuv_hardware_normalized * 65535.0) / 64.0;
+    float3 yuv_corrected = (yuv_10bit / 1023.0) - cscParams.offsets;
+
+    float3 rgb;
+    rgb.r = dot(yuv_corrected, cscParams.matrix[0]);
+    rgb.g = dot(yuv_corrected, cscParams.matrix[1]);
+    rgb.b = dot(yuv_corrected, cscParams.matrix[2]);
+    rgb = clamp(rgb, 0.0, 1.0);
+
+    float3 linear_rgb = pq_to_linear_rgb(rgb) / 100.0f;
+    return float4(linear_rgb, 1.0f);
+}

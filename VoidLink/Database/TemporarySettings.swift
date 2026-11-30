@@ -24,6 +24,11 @@ let PortraitStreamOffsetDefaultsKey = "portraitStreamVerticalOffset"
     case h264 = 1
     case hevc = 2
     case av1 = 3
+    case proresProxy = 4
+    case proresLT = 5
+    case prores422 = 6
+    case prores4444 = 7
+    case pyrowave = 8
 }
 
 @objcMembers

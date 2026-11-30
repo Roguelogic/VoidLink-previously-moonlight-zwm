@@ -15,6 +15,7 @@
 #import "AppDelegate.h"
 #import "TemporaryHost.h"
 #import "TemporaryApp.h"
+#import "PyroWaveDecoder.h"
 #import "VoidLink-Swift.h"
 
 #import <VideoToolbox/VideoToolbox.h>
@@ -178,6 +179,26 @@ void DrCleanup(void)
             else {
                 return @"AV1 10-bit YUV444 SDR";
             }
+        case VIDEO_FORMAT_PRORES_422_PROXY:
+        case VIDEO_FORMAT_PRORES_422_PROXY_HDR:
+            return LiGetCurrentHostDisplayHdrMode() ? @"ProRes 422 Proxy HDR" : @"ProRes 422 Proxy SDR";
+        case VIDEO_FORMAT_PRORES_422_LT:
+        case VIDEO_FORMAT_PRORES_422_LT_HDR:
+            return LiGetCurrentHostDisplayHdrMode() ? @"ProRes 422 LT HDR" : @"ProRes 422 LT SDR";
+        case VIDEO_FORMAT_PRORES_422:
+        case VIDEO_FORMAT_PRORES_422_HDR:
+            return LiGetCurrentHostDisplayHdrMode() ? @"ProRes 422 HDR" : @"ProRes 422 SDR";
+        case VIDEO_FORMAT_PRORES_4444:
+        case VIDEO_FORMAT_PRORES_4444_HDR:
+            return LiGetCurrentHostDisplayHdrMode() ? @"ProRes 4444 HDR" : @"ProRes 4444 SDR";
+        case VIDEO_FORMAT_PYROWAVE:
+            return @"PyroWave 8-bit 4:2:0";
+        case VIDEO_FORMAT_PYROWAVE_HDR10:
+            return LiGetCurrentHostDisplayHdrMode() ? @"PyroWave 10-bit HDR" : @"PyroWave 10-bit SDR";
+        case VIDEO_FORMAT_PYROWAVE_444:
+            return @"PyroWave 8-bit 4:4:4";
+        case VIDEO_FORMAT_PYROWAVE_HDR10_444:
+            return LiGetCurrentHostDisplayHdrMode() ? @"PyroWave 10-bit 4:4:4 HDR" : @"PyroWave 10-bit 4:4:4 SDR";
         default:
             return @"UNKNOWN";
     }
@@ -189,12 +210,6 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     int ret;
     CFTimeInterval decodeStartTime = CACurrentMediaTime();
 
-    unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength);
-    if (data == NULL) {
-        // A frame was lost due to OOM condition
-        return DR_NEED_IDR;
-    }
-    
     CFTimeInterval now = CACurrentMediaTime();
     if (!lastFrameNumber) {
         currentVideoStats.startTime = now;
@@ -244,6 +259,23 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     currentVideoStats.totalFrames++;
 
     [bwTracker addBytes:decodeUnit->fullLength];
+
+    PLENTRY firstEntry = decodeUnit->bufferList;
+    if ((activeVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0 &&
+        firstEntry != NULL &&
+        firstEntry->next == NULL &&
+        firstEntry->bufferType == BUFFER_TYPE_PICDATA) {
+        return [renderer submitBorrowedPyroWaveBuffer:(const unsigned char *)firstEntry->data
+                                               length:firstEntry->length
+                                           decodeUnit:decodeUnit
+                                      decodeStartTime:decodeStartTime];
+    }
+
+    unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength);
+    if (data == NULL) {
+        // A frame was lost due to OOM condition
+        return DR_NEED_IDR;
+    }
 
     PLENTRY entry = decodeUnit->bufferList;
     while (entry != NULL) {
@@ -1031,10 +1063,14 @@ void ClDs5HapticsIrV2(const LI_DS5_HAPTICS_IR_FRAME_V2* frame)
     LiInitializeVideoCallbacks(&_drCallbacks);
     _drCallbacks.setup = DrDecoderSetup;
     _drCallbacks.cleanup = DrCleanup;
-    // Use pull renderer for legacy and off frame pacing, direct submit for queue-based frame pacing
+    // Use pull renderer only for legacy frame pacing; Off mode uses direct submit
+    // with DisplayImmediately to eliminate CADisplayLink polling latency (~4.2ms avg).
     DataManager* dataMan = [[DataManager alloc] init];
-    FramePacingMode framePacingMode = [[dataMan getSettings].framePacingMode integerValue];
-    if (framePacingMode == FramePacingModeLegacy || framePacingMode == FramePacingModeOff) {
+    TemporarySettings* settings = [dataMan getSettings];
+    RenderingBackend renderingBackend = [settings.renderingBackend integerValue];
+    FramePacingMode framePacingMode = [settings.framePacingMode integerValue];
+    BOOL forceMetalForPyrowave = (settings.preferredCodec == TemporarySettingsCodecPreferencePyrowave && [PyroWaveDecoder isSupported]);
+    if (!forceMetalForPyrowave && renderingBackend == RENDER_AVSB && framePacingMode == FramePacingModeLegacy) {
         _drCallbacks.capabilities = CAPABILITY_PULL_RENDERER |
                                     CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC |
                                     CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
