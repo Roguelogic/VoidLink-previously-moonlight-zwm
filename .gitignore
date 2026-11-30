@@ -14,3 +14,5 @@ build-home/
 *.xccheckout
 .github
 README.md
+.derivedData/
+build_ios/
