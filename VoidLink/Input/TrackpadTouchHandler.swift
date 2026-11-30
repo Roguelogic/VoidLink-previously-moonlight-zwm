@@ -41,7 +41,11 @@ import UIKit
     private var macMagnifying = false
     private var macRotating = false
     private var macRotationReady = false
+    private var macScrolling = false
     private var macScrollRemainder = CGVector.zero
+    private var macScrollVel = CGVector.zero
+    private var macScrollSampleCount = 0
+    private var macLastScrollTime: TimeInterval = 0
 
     @objc init(view: StreamView, settings: TemporarySettings) {
         streamView = view
@@ -158,7 +162,7 @@ import UIKit
             } else if macMidpointTravel > 0 {
                 macGestureMode = macAxisTravel.dx > macAxisTravel.dy ? .horizontal : .vertical
             }
-            outputBaseline = start
+            outputBaseline = macGestureMode == .magnify ? start : previous
             resetMacSampling()
             macPreviousSample = sample
         }
@@ -181,15 +185,25 @@ import UIKit
                 }
             }
         case .horizontal:
-            let amount = macScrollRemainder.dx + midpointDelta.dx * gestureSensitivity * 5.5
-            let delta = scrollUnits(amount)
-            macScrollRemainder.dx = amount - CGFloat(delta)
-            if delta != 0 { LiSendHighResHScrollEvent(delta) }
+            let amount = midpointDelta.dx * gestureSensitivity * 5.5
+            if LiGetHostMacTrackpadScroll() {
+                sendMacScroll(dx: -amount, dy: 0, time: sample.time)
+            } else {
+                let total = macScrollRemainder.dx + amount
+                let delta = scrollUnits(total)
+                macScrollRemainder.dx = total - CGFloat(delta)
+                if delta != 0 { LiSendHighResHScrollEvent(delta) }
+            }
         case .vertical:
-            let amount = macScrollRemainder.dy + midpointDelta.dy * gestureSensitivity * 5.5
-            let delta = scrollUnits(amount)
-            macScrollRemainder.dy = amount - CGFloat(delta)
-            if delta != 0 { LiSendHighResScrollEvent(delta) }
+            let amount = midpointDelta.dy * gestureSensitivity * 5.5
+            if LiGetHostMacTrackpadScroll() {
+                sendMacScroll(dx: 0, dy: amount, time: sample.time)
+            } else {
+                let total = macScrollRemainder.dy + amount
+                let delta = scrollUnits(total)
+                macScrollRemainder.dy = total - CGFloat(delta)
+                if delta != 0 { LiSendHighResScrollEvent(delta) }
+            }
         case nil:
             break
         }
@@ -197,6 +211,37 @@ import UIKit
         guard macGestureMode != .magnify || macMagnifying else { return }
         sendMacRotation(from: macRotationReady ? previous : outputBaseline, to: sample)
         macRotationReady = true
+    }
+
+    private func sendMacScroll(dx: CGFloat, dy: CGFloat, time: TimeInterval) {
+        guard dx != 0 || dy != 0 else { return }
+        if macScrolling {
+            let dt = time - macLastScrollTime
+            if dt > 0.001 && dt <= 0.085 {
+                let instVx = dx / dt
+                let instVy = dy / dt
+                let reversed = abs(instVx) > abs(instVy)
+                    ? (macScrollVel.dx * instVx < 0)
+                    : (macScrollVel.dy * instVy < 0)
+                if macScrollSampleCount == 0 || reversed {
+                    macScrollVel = CGVector(dx: instVx, dy: instVy)
+                } else {
+                    macScrollVel = CGVector(
+                        dx: 0.60 * instVx + 0.40 * macScrollVel.dx,
+                        dy: 0.60 * instVy + 0.40 * macScrollVel.dy
+                    )
+                }
+                macScrollSampleCount += 1
+            } else if dt > 0.085 {
+                macScrollVel = .zero
+                macScrollSampleCount = 0
+            }
+        }
+        macLastScrollTime = time
+        let phase = UInt8(macScrolling ? LI_MAC_SCROLL_CHANGE : LI_MAC_SCROLL_BEGIN)
+        if LiSendMacScrollEvent(phase, Float(dx), Float(dy)) == 0 {
+            macScrolling = true
+        }
     }
 
     private func sendMacRotation(from previous: MacPairSample, to sample: MacPairSample) {
@@ -218,7 +263,7 @@ import UIKit
         }) {
             return
         }
-        finishMacGestures(cancelled: cancelled)
+        finishMacGestures(cancelled: cancelled, eventTime: event?.timestamp ?? ProcessInfo.processInfo.systemUptime)
         macGestureMode = nil
         macScrollRemainder = .zero
     }
@@ -227,13 +272,29 @@ import UIKit
         Int16(min(max(amount.rounded(.towardZero), CGFloat(Int16.min)), CGFloat(Int16.max)))
     }
 
-    private func finishMacGestures(cancelled: Bool) {
+    private func finishMacGestures(cancelled: Bool, eventTime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         let phase = UInt8(cancelled ? LI_MAC_MAGNIFY_CANCEL : LI_MAC_MAGNIFY_END)
         if macMagnifying, LiSendMacMagnifyEvent(phase, 0) == 0 {
             macMagnifying = false
         }
         finishMacRotation(phase: phase)
         macRotationReady = false
+        if macScrolling {
+            if !cancelled {
+                let fresh = macScrollSampleCount >= 1 && (eventTime - macLastScrollTime) <= 0.055
+                _ = LiSendMacScrollEvent(
+                    UInt8(LI_MAC_SCROLL_END),
+                    fresh ? Float(macScrollVel.dx) : 0,
+                    fresh ? Float(macScrollVel.dy) : 0
+                )
+            } else {
+                _ = LiSendMacScrollEvent(UInt8(LI_MAC_SCROLL_CANCEL), 0, 0)
+            }
+            macScrolling = false
+            macScrollVel = .zero
+            macScrollSampleCount = 0
+            macLastScrollTime = 0
+        }
     }
 
     private func finishMacRotation(phase: UInt8) {
@@ -416,6 +477,9 @@ import UIKit
         }
         if macRotating {
             _ = LiSendMacRotateEvent(UInt8(LI_MAC_MAGNIFY_CANCEL), 0)
+        }
+        if macScrolling {
+            _ = LiSendMacScrollEvent(UInt8(LI_MAC_SCROLL_CANCEL), 0, 0)
         }
         sender.reset()
     }

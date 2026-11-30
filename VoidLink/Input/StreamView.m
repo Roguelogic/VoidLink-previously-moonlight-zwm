@@ -70,6 +70,13 @@ static NSString * const KeyboardInputSentinel = @"\u200B";
     float lastMouseX;
     float lastMouseY;
     CGPoint lastScrollTranslation;
+    BOOL macScrollActive;
+    NSTimeInterval lastContinuousScrollTimestamp;
+    double continuousScrollVelX;
+    double continuousScrollVelY;
+    NSUInteger continuousScrollSampleCount;
+    double fallbackScrollRemX;
+    double fallbackScrollRemY;
     
     // Citrix X1 mouse support
     X1Mouse* x1mouse;
@@ -582,11 +589,12 @@ static NSString * const KeyboardInputSentinel = @"\u200B";
 }
 
 - (void)liftMetalVideoViewIfNeeded:(CGFloat)liftHeight {
-    // Check if we're using Metal rendering backend
+    // Check if we're using Metal rendering backend (or PyroWave which forces Metal)
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* currentSettings = [dataMan getSettings];
     
-    if ([currentSettings.renderingBackend intValue] == RENDER_METAL) {
+    if ([currentSettings.renderingBackend intValue] == RENDER_METAL ||
+        currentSettings.preferredCodec == TemporarySettingsCodecPreferencePyrowave) {
         // Find the StreamFrameViewController that contains the MetalViewController
         UIViewController* parentVC = nil;
         UIResponder* responder = self.streamFrameTopLayerView;
@@ -1830,37 +1838,134 @@ static CGFloat previousRollAngle = 0;
     }
 }
 
-- (void)mouseWheelMovedContinuous:(UIPanGestureRecognizer *)gesture {
-    switch (gesture.state) {
-        case UIGestureRecognizerStateBegan:
-        case UIGestureRecognizerStateChanged:
-            break;
-        
-        case UIGestureRecognizerStateEnded:
-        default:
-            // Ignore recognition failure and other states
-            lastScrollTranslation = CGPointMake(0, 0);
-            return;
-    }
-    
-    CGPoint currentScrollTranslation = [gesture translationInView:self];
-    const short translationMultiplier = 120 * 20; // WHEEL_DELTA * 20
-    
-    {
-        short translationDeltaY = ((currentScrollTranslation.y - lastScrollTranslation.y) / self.bounds.size.height) * translationMultiplier;
-        if(settings.reverseMouseWheelDirection) translationDeltaY = - translationDeltaY;
-        if (translationDeltaY != 0) {
-            LiSendHighResScrollEvent(translationDeltaY);
-            lastScrollTranslation = currentScrollTranslation;
-        }
+- (void)emitFallbackContinuousScrollDeltaX:(double)deltaX deltaY:(double)deltaY {
+    fallbackScrollRemY += deltaY;
+    fallbackScrollRemX += deltaX;
+
+    short scrollY = (short)fmax((double)INT16_MIN, fmin((double)INT16_MAX, trunc(fallbackScrollRemY)));
+    if (scrollY != 0) {
+        fallbackScrollRemY -= scrollY;
+        LiSendHighResScrollEvent(scrollY);
     }
 
-    {
-        short translationDeltaX = ((currentScrollTranslation.x - lastScrollTranslation.x) / self.bounds.size.width) * translationMultiplier;
-        if (translationDeltaX != 0) {
-            // Direction is reversed from vertical scrolling
-            LiSendHighResHScrollEvent(-translationDeltaX);
+    short scrollX = (short)fmax((double)INT16_MIN, fmin((double)INT16_MAX, trunc(fallbackScrollRemX)));
+    if (scrollX != 0) {
+        fallbackScrollRemX -= scrollX;
+        // Direction is reversed from vertical scrolling
+        LiSendHighResHScrollEvent(-scrollX);
+    }
+}
+
+- (void)resetContinuousScrollTracking {
+    lastScrollTranslation = CGPointZero;
+    continuousScrollVelX = 0.0;
+    continuousScrollVelY = 0.0;
+    continuousScrollSampleCount = 0;
+    fallbackScrollRemX = 0.0;
+    fallbackScrollRemY = 0.0;
+}
+
+- (void)mouseWheelMovedContinuous:(UIPanGestureRecognizer *)gesture {
+    double scaleX = (self.bounds.size.width > 0) ? (120.0 * 20.0 / self.bounds.size.width) : 2.5;
+    double scaleY = (self.bounds.size.height > 0) ? (120.0 * 20.0 / self.bounds.size.height) : 2.5;
+
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan: {
+            [self resetContinuousScrollTracking];
+            lastContinuousScrollTimestamp = CACurrentMediaTime();
+
+            CGPoint currentScrollTranslation = [gesture translationInView:self];
+            double rawDx = currentScrollTranslation.x;
+            double rawDy = currentScrollTranslation.y;
+            double mag = hypot(rawDx, rawDy);
+            double clampScale = (mag > 12.0) ? (12.0 / mag) : 1.0;
+            double deltaX = rawDx * clampScale * scaleX;
+            double deltaY = rawDy * clampScale * scaleY;
+            if (settings.reverseMouseWheelDirection) deltaY = -deltaY;
             lastScrollTranslation = currentScrollTranslation;
+
+            if (LiGetHostMacTrackpadScroll()) {
+                macScrollActive = (LiSendMacScrollEvent(LI_MAC_SCROLL_BEGIN, (float)deltaX, (float)deltaY) == 0);
+            } else {
+                macScrollActive = NO;
+                [self emitFallbackContinuousScrollDeltaX:deltaX deltaY:deltaY];
+            }
+            return;
+        }
+
+        case UIGestureRecognizerStateChanged: {
+            CGPoint currentScrollTranslation = [gesture translationInView:self];
+            double dxPt = currentScrollTranslation.x - lastScrollTranslation.x;
+            double dyPt = currentScrollTranslation.y - lastScrollTranslation.y;
+            lastScrollTranslation = currentScrollTranslation;
+
+            double deltaX = dxPt * scaleX;
+            double deltaY = dyPt * scaleY;
+            if (settings.reverseMouseWheelDirection) deltaY = -deltaY;
+            if (deltaX == 0.0 && deltaY == 0.0) {
+                return;
+            }
+
+            NSTimeInterval now = CACurrentMediaTime();
+            NSTimeInterval dt = now - lastContinuousScrollTimestamp;
+            if (dt > 0.001 && dt <= 0.085) {
+                double instVx = deltaX / dt;
+                double instVy = deltaY / dt;
+                BOOL reversed = fabs(instVx) > fabs(instVy)
+                    ? (continuousScrollVelX * instVx < 0.0)
+                    : (continuousScrollVelY * instVy < 0.0);
+                if (continuousScrollSampleCount == 0 || reversed) {
+                    continuousScrollVelX = instVx;
+                    continuousScrollVelY = instVy;
+                } else {
+                    continuousScrollVelX = 0.60 * instVx + 0.40 * continuousScrollVelX;
+                    continuousScrollVelY = 0.60 * instVy + 0.40 * continuousScrollVelY;
+                }
+                continuousScrollSampleCount++;
+            } else if (dt > 0.085) {
+                continuousScrollVelX = 0.0;
+                continuousScrollVelY = 0.0;
+                continuousScrollSampleCount = 0;
+            }
+            lastContinuousScrollTimestamp = now;
+
+            if (LiGetHostMacTrackpadScroll()) {
+                uint8_t phase = macScrollActive ? LI_MAC_SCROLL_CHANGE : LI_MAC_SCROLL_BEGIN;
+                if (LiSendMacScrollEvent(phase, (float)deltaX, (float)deltaY) == 0) {
+                    macScrollActive = YES;
+                }
+            } else {
+                [self emitFallbackContinuousScrollDeltaX:deltaX deltaY:deltaY];
+            }
+            return;
+        }
+
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        default: {
+            if (macScrollActive) {
+                macScrollActive = NO;
+                if (gesture.state == UIGestureRecognizerStateEnded) {
+                    NSTimeInterval sinceLastMove = CACurrentMediaTime() - lastContinuousScrollTimestamp;
+                    float vx = 0.0f;
+                    float vy = 0.0f;
+                    if (sinceLastMove <= 0.055) {
+                        if (continuousScrollSampleCount >= 1) {
+                            vx = (float)continuousScrollVelX;
+                            vy = (float)continuousScrollVelY;
+                        } else {
+                            CGPoint vel = [gesture velocityInView:self];
+                            vx = (float)(vel.x * scaleX);
+                            vy = (float)((settings.reverseMouseWheelDirection ? -vel.y : vel.y) * scaleY);
+                        }
+                    }
+                    LiSendMacScrollEvent(LI_MAC_SCROLL_END, vx, vy);
+                } else {
+                    LiSendMacScrollEvent(LI_MAC_SCROLL_CANCEL, 0.0f, 0.0f);
+                }
+            }
+            [self resetContinuousScrollTracking];
+            return;
         }
     }
 }
@@ -2191,6 +2296,10 @@ static CGFloat previousRollAngle = 0;
         [(RelativeTouchHandler*)sessionTouchHandler reset];
     }
 #endif
+    if (macScrollActive) {
+        LiSendMacScrollEvent(LI_MAC_SCROLL_CANCEL, 0.0f, 0.0f);
+        macScrollActive = NO;
+    }
     [keyInputField resignFirstResponder];
     keyInputField.backspaceHandler = nil;
     keyInputField.delegate = nil;
