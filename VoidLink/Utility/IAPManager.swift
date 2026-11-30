@@ -167,7 +167,8 @@ import UIKit
 
     @available(iOS 15.0, *, *)
     private func fetchProductsStoreKit2() async {
-        let ids = Set(AddOnProduct.allCases.map { $0.productId() })
+        let ids = Set(AddOnProduct.allCases.map { $0.productId() }.filter { !$0.isEmpty })
+        guard !ids.isEmpty else { return }
         do {
             let sk2Products = try await Product.products(for: ids)
             let idsFetched = sk2Products.map { $0.id }
@@ -185,7 +186,7 @@ import UIKit
     @objc public var skProducts: [SKProduct] = []
     private var productsRequest: SKProductsRequest?
     private func fetchProductsLegacy() {
-        let productIds = Set(AddOnProduct.allCases.map { $0.productId() })
+        let productIds = Set(AddOnProduct.allCases.map { $0.productId() }.filter { !$0.isEmpty })
         
         
         guard productsRequest == nil else { return }
@@ -400,10 +401,28 @@ import UIKit
 #endif
     
     // MARK: Utils
+    private static func isUnlockedWithoutStoreKit(_ product: AddOnProduct) -> Bool {
+        switch product {
+        case .PencilProPack:
+            return PublicUtils.isIPad && !PublicUtils.isIAPAddonAvailable
+        }
+    }
+
     @objc static public func checkPurchaseInfo(
         _ product: AddOnProduct,
         completion: @escaping (PurchaseInfo) -> Void
     ) {
+        if isUnlockedWithoutStoreKit(product) {
+            let info = PurchaseInfo(status: .purchased, expirationDate: nil)
+            if Thread.isMainThread {
+                completion(info)
+            } else {
+                DispatchQueue.main.async {
+                    completion(info)
+                }
+            }
+            return
+        }
         let productID = product.productId()
         if #available(iOS 15.0, *) {
             Task {
@@ -461,6 +480,9 @@ import UIKit
 
     /// RAM-only query; returns false while the purchase status is unknown.
     @objc public static func isValid(_ product: AddOnProduct) -> Bool {
+        if isUnlockedWithoutStoreKit(product) {
+            return true
+        }
         return purchaseCache[product] ?? false
     }
 

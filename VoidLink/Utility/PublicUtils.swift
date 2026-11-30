@@ -313,8 +313,7 @@ import VideoToolbox
     }()
     
     @objc public static var pencilSectionAvailable: Bool = {
-        let availableIds = ["com.voidlink.iOS", "com.voidlinkextreme.iOS", "com.voidlink.tf.debug10.iOS"]
-        return availableIds.contains(Bundle.main.bundleIdentifier ?? "") && isIPad
+        return isIPad
     }()
     
     @objc public static let isGUIWidgetPickerAvailable: Bool = {
