@@ -36,9 +36,13 @@
 @interface StreamView() <X1KitMouseDelegate, UITextFieldDelegate>
 #else
 @interface StreamView() <X1KitMouseDelegate, UITextFieldDelegate, UIPointerInteractionDelegate, InputAccessoryBarDelegate>
+- (void)resetContinuousScrollTracking;
+- (void)ensurePointerAndWheelRecognizersAttached;
+- (void)resetTouchHandlersIfNeeded;
 #endif
 @property (weak, nonatomic) StreamFrameViewController* streamFrameVC;
 @property (assign, atomic, readwrite) StreamInputGeometry inputGeometry;
+- (void)cancelActiveMacScroll;
 @end
 
 
@@ -46,6 +50,16 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 // Keeps the input field nonempty so we can distinguish Backspace from ordinary input
 // without showing a character in the tvOS system keyboard.
 static NSString * const KeyboardInputSentinel = @"\u200B";
+
+static dispatch_queue_t StreamViewKeyReleaseQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        queue = dispatch_queue_create("com.voidlink.streamview.keyrelease", attr);
+    });
+    return queue;
+}
 
 /*
  Stream Video has been moved out of this class to _renderView in StreamFrameViewController.
@@ -95,6 +109,7 @@ static NSString * const KeyboardInputSentinel = @"\u200B";
     NSDictionary<NSString *, NSNumber *> *dictCodes;
 #if !TARGET_OS_TV
     CustomTapGestureRecognizer *keyboardToggleRecognizer;
+    UIPointerInteraction *pointerInteraction API_AVAILABLE(ios(13.4));
 #endif
     UIPanGestureRecognizer *discreteMouseWheelRecognizer;
     UIPanGestureRecognizer *continuousMouseWheelRecognizer;
@@ -255,32 +270,43 @@ static NSString * const KeyboardInputSentinel = @"\u200B";
     // but unfortunately that isn't possible today. GCMouse doesn't recognize many
     // mice correctly, but UIKit does. We will register for both and ignore UIKit
     // events if a GCMouse is connected.
+    [self cancelActiveMacScroll];
     if (@available(iOS 13.4, *)) {
-        [self addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
+        BOOL pointerInteractionAlreadyAttached = (pointerInteraction != nil && pointerInteraction.view == self);
+        if (pointerInteraction == nil) {
+            pointerInteraction = [[UIPointerInteraction alloc] initWithDelegate:self];
+        }
         
-        UIPanGestureRecognizer *discreteMouseWheelRecognizer = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(mouseWheelMovedDiscrete:)];
-        discreteMouseWheelRecognizer.maximumNumberOfTouches = 0;
-        discreteMouseWheelRecognizer.allowedScrollTypesMask = UIScrollTypeMaskDiscrete;
-        discreteMouseWheelRecognizer.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
-        [self addGestureRecognizer:discreteMouseWheelRecognizer];
+        if (discreteMouseWheelRecognizer == nil) {
+            discreteMouseWheelRecognizer = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(mouseWheelMovedDiscrete:)];
+            discreteMouseWheelRecognizer.maximumNumberOfTouches = 0;
+            discreteMouseWheelRecognizer.allowedScrollTypesMask = UIScrollTypeMaskDiscrete;
+            discreteMouseWheelRecognizer.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
+        }
         
-        UIPanGestureRecognizer *continuousMouseWheelRecognizer = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(mouseWheelMovedContinuous:)];
-        continuousMouseWheelRecognizer.maximumNumberOfTouches = 0;
-        continuousMouseWheelRecognizer.allowedScrollTypesMask = UIScrollTypeMaskContinuous;
-        continuousMouseWheelRecognizer.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
-        [self addGestureRecognizer:continuousMouseWheelRecognizer];
+        if (continuousMouseWheelRecognizer == nil) {
+            continuousMouseWheelRecognizer = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(mouseWheelMovedContinuous:)];
+            continuousMouseWheelRecognizer.maximumNumberOfTouches = 0;
+            continuousMouseWheelRecognizer.allowedScrollTypesMask = UIScrollTypeMaskContinuous;
+            continuousMouseWheelRecognizer.allowedTouchTypes = @[@(UITouchTypeIndirectPointer)];
+        }
         
+        if (pointerInteractionAlreadyAttached) {
+            [pointerInteraction invalidate];
+        }
         isPencilHovering = false;
     }
     
     
 #if defined(__IPHONE_16_1) || defined(__TVOS_16_1)
     if (@available(iOS 16.1, *)) {
-        UIHoverGestureRecognizer *stylusHoverRecognizer = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(sendStylusHoverEvent:)];
-        stylusHoverRecognizer.allowedTouchTypes = @[@(UITouchTypePencil)];
-        [self addGestureRecognizer:stylusHoverRecognizer];
+        if (stylusHoverRecognizer == nil) {
+            stylusHoverRecognizer = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(sendStylusHoverEvent:)];
+            stylusHoverRecognizer.allowedTouchTypes = @[@(UITouchTypePencil)];
+        }
     }
 #endif
+    [self ensurePointerAndWheelRecognizersAttached];
 #endif
     
     x1mouse = [[X1Mouse alloc] init];
@@ -302,6 +328,7 @@ static NSString * const KeyboardInputSentinel = @"\u200B";
     sessionTouchHandler = nil;
     (void)profile;
 #else
+    [self resetTouchHandlersIfNeeded];
     if ([sessionTouchHandler isKindOfClass:[RelativeTouchHandler class]]) {
         [(RelativeTouchHandler*)sessionTouchHandler reset];
     }
@@ -1301,6 +1328,11 @@ static CGFloat previousRollAngle = 0;
             type = LI_TOUCH_EVENT_HOVER_LEAVE;
             // NSLog(@"UIGestureRecognizerStateEnded %f", CACurrentMediaTime());
             break;
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            type = LI_TOUCH_EVENT_HOVER_LEAVE;
+            isPencilHovering = false;
+            break;
         default:
             return;
     }
@@ -1340,31 +1372,35 @@ static CGFloat previousRollAngle = 0;
         barrelRoll = [self getBarrelRollFromRollAngle:gesture.rollAngle];
     }
     
-    __block CGPoint normalizedHoverLocation = CGPointMake(location.x/videoSize.width, location.y/videoSize.height);
-    dispatch_after(0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0), ^{// Code to execute after the delay
-        if(PencilHandler.isDrawing && PencilHandler.pencilAndHoverMode == pencilOnly && PencilHandler.pencilAndHoverMode == hoverDisabled) return;
-        switch (PencilHandler.pencilAndHoverMode) {
-            case pencilOnly:
-                if(PencilHandler.isTurningToHover) {
-                     normalizedHoverLocation = PencilHandler.shared.latestNormalizedLocation;
-                    PencilHandler.isTurningToHover = false;
-                }
-                if(!PencilHandler.isDrawing) LiSendPenEventWithBarrelRoll(type, LI_TOOL_TYPE_PEN, 0, normalizedHoverLocation.x, normalizedHoverLocation.y, distance, 0.0f, 0.0f, rotationAngle, tiltAngle, barrelRoll) ;
-                break;
-            case pencilToMouse:
-                if(gesture.state != UIGestureRecognizerStateEnded) [self updateCursorLocation:originalLocation isMouse:NO];
-                break;
-            case hoverDisabled:
-                break;
-            case pencilToTouch:
-                /*
-                LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height, distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
-                [self updateCursorLocation:location isMouse:YES]; */
-                break;
-            default:
-                break;
+    switch (PencilHandler.pencilAndHoverMode) {
+        case pencilOnly: {
+            CGPoint normalizedHoverLocation = (videoSize.width > 0 && videoSize.height > 0)
+                ? CGPointMake(location.x / videoSize.width, location.y / videoSize.height)
+                : CGPointZero;
+            if (PencilHandler.isTurningToHover) {
+                normalizedHoverLocation = PencilHandler.shared.latestNormalizedLocation;
+                PencilHandler.isTurningToHover = false;
+            }
+            if (!PencilHandler.isDrawing && videoSize.width > 0 && videoSize.height > 0) {
+                LiSendPenEventWithBarrelRoll(type, LI_TOOL_TYPE_PEN, 0, normalizedHoverLocation.x, normalizedHoverLocation.y, distance, 0.0f, 0.0f, rotationAngle, tiltAngle, barrelRoll);
+            }
+            break;
         }
-    });
+        case pencilToMouse:
+            if (type != LI_TOUCH_EVENT_HOVER_LEAVE) {
+                [self updateCursorLocation:originalLocation isMouse:NO];
+            }
+            break;
+        case hoverDisabled:
+            break;
+        case pencilToTouch:
+            /*
+            LiSendPenEvent(type, LI_TOOL_TYPE_PEN, 0, location.x / videoSize.width, location.y / videoSize.height, distance, 0.0f, 0.0f, rotationAngle, tiltAngle);
+            [self updateCursorLocation:location isMouse:YES]; */
+            break;
+        default:
+            break;
+    }
 }
 
 #endif
@@ -1440,6 +1476,13 @@ static CGFloat previousRollAngle = 0;
     return barButton;
 }
 
+- (void)sendTapKeyCode:(short)keyCode {
+    LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), StreamViewKeyReleaseQueue(), ^{
+        LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+    });
+}
+
 - (void)toolbarButtonClicked:(UIButton *)sender {
     BOOL isToggleable = [objc_getAssociatedObject(sender, "isToggleable") boolValue];
     BOOL isOn = [objc_getAssociatedObject(sender, "isOn") boolValue];
@@ -1474,9 +1517,7 @@ static CGFloat previousRollAngle = 0;
             }
         }
         else {
-            LiSendKeyboardEvent(keyCode, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
-            LiSendKeyboardEvent(keyCode, KEY_ACTION_UP, 0);
+            [self sendTapKeyCode:keyCode];
         }
     }
 }
@@ -1677,7 +1718,7 @@ static CGFloat previousRollAngle = 0;
     }
 }
 
-- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+- (BOOL)handlePressesRelease:(NSSet<UIPress *> *)presses {
     if (@available(iOS 17.0, *)) nil;
     else {
         BOOL shouldRestoreMagnifierMetrics = NO;
@@ -1706,8 +1747,18 @@ static CGFloat previousRollAngle = 0;
         }
     }
     
-    if (!handled) {
+    return handled;
+}
+
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![self handlePressesRelease:presses]) {
         [super pressesEnded:presses withEvent:event];
+    }
+}
+
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (![self handlePressesRelease:presses]) {
+        [super pressesCancelled:presses withEvent:event];
     }
 }
 
@@ -1776,6 +1827,41 @@ static CGFloat previousRollAngle = 0;
 }
 
 #if !TARGET_OS_TV
+- (void)ensurePointerAndWheelRecognizersAttached {
+    if (@available(iOS 13.4, *)) {
+        if (pointerInteraction != nil && pointerInteraction.view != self) {
+            [self addInteraction:pointerInteraction];
+        }
+        if (discreteMouseWheelRecognizer != nil && discreteMouseWheelRecognizer.view != self) {
+            [self addGestureRecognizer:discreteMouseWheelRecognizer];
+        }
+        if (continuousMouseWheelRecognizer != nil && continuousMouseWheelRecognizer.view != self) {
+            [self addGestureRecognizer:continuousMouseWheelRecognizer];
+        }
+    }
+#if defined(__IPHONE_16_1) || defined(__TVOS_16_1)
+    if (@available(iOS 16.1, *)) {
+        if (stylusHoverRecognizer != nil && stylusHoverRecognizer.view != self) {
+            [self addGestureRecognizer:stylusHoverRecognizer];
+        }
+    }
+#endif
+}
+
+- (void)resetPointerStateForForeground {
+    [self cancelActiveMacScroll];
+    isPencilHovering = false;
+    lastMouseButtonMask = 0;
+    if (lastMouseX != 0 || lastMouseY != 0) {
+        lastMouseX = -1;
+        lastMouseY = -1;
+    }
+    [self ensurePointerAndWheelRecognizersAttached];
+    if (@available(iOS 13.4, *)) {
+        [pointerInteraction invalidate];
+    }
+}
+
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse {
     CGPoint normalizedLocation = [self adjustCoordinatesForVideoArea:location];
     CGSize videoSize = [self getVideoAreaSize];
@@ -1804,6 +1890,9 @@ static CGFloat previousRollAngle = 0;
                           defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4)) {
     if (@available(iOS 14.0, *)) {
         if ([GCMouse current] != nil && localMousePointerMode == 0) {
+            if (!self.window.windowScene.pointerLockState.locked && [self.streamFrameVC prefersPointerLocked]) {
+                [self.streamFrameVC setNeedsUpdateOfPrefersPointerLocked];
+            }
             // We'll handle this with GCMouse. Do nothing here.
             return nil;
         }
@@ -1816,14 +1905,9 @@ static CGFloat previousRollAngle = 0;
                               self.bounds.size.height / 2 - videoSize.height / 2);
     
     // Move the cursor on the host if no buttons are pressed.
-    // Motion with buttons pressed in handled in touchesMoved:
-    if (lastMouseButtonMask == 0) {
-        dispatch_time_t delayTime = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.001 * NSEC_PER_SEC));
-        dispatch_after(delayTime, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0), ^{
-            if(!self->isPencilHovering) {
-                [self updateCursorLocation:request.location isMouse:YES];
-            }
-        });
+    // Motion with buttons pressed is handled in touchesMoved:
+    if (lastMouseButtonMask == 0 && !isPencilHovering) {
+        [self updateCursorLocation:request.location isMouse:YES];
     }
     
     // The pointer interaction should cover the video region only
@@ -2027,9 +2111,7 @@ static CGFloat previousRollAngle = 0;
         return false;
     }
     
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
-    usleep(50 * 1000);
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    [self sendTapKeyCode:0x0d];
     
     return NO;
 }
@@ -2282,7 +2364,37 @@ static CGFloat previousRollAngle = 0;
     return YES;
 }
 
+- (void)resetTouchHandlersIfNeeded {
+    if ([self->touchHandler respondsToSelector:@selector(resetActiveTouches)]) {
+        [(id)self->touchHandler resetActiveTouches];
+    }
+    if (sessionTouchHandler != self->touchHandler &&
+        [sessionTouchHandler respondsToSelector:@selector(resetActiveTouches)]) {
+        [(id)sessionTouchHandler resetActiveTouches];
+    }
+}
+
 #endif
+
+- (void)cancelActiveMacScroll {
+    if (macScrollActive) {
+        LiSendMacScrollEvent(LI_MAC_SCROLL_CANCEL, 0.0f, 0.0f);
+        macScrollActive = NO;
+    }
+#if !TARGET_OS_TV
+    [self resetContinuousScrollTracking];
+#endif
+}
+
+- (void)releaseHeldInputsForResignActive {
+    [KeyboardSupport releaseAllPressedKeys];
+    [self cancelActiveMacScroll];
+#if !TARGET_OS_TV
+    [self resetTouchHandlersIfNeeded];
+    isPencilHovering = false;
+    lastMouseButtonMask = 0;
+#endif
+}
 
 - (void)cleanUp{
 #if TARGET_OS_TV
@@ -2292,14 +2404,13 @@ static CGFloat previousRollAngle = 0;
     [[NSNotificationCenter defaultCenter] removeObserver:self name:VoidLinkTvOSRemotePlayPauseTappedNotification object:nil];
 #endif
 #if !TARGET_OS_TV
+    [self resetTouchHandlersIfNeeded];
     if ([sessionTouchHandler isKindOfClass:[RelativeTouchHandler class]]) {
         [(RelativeTouchHandler*)sessionTouchHandler reset];
     }
 #endif
-    if (macScrollActive) {
-        LiSendMacScrollEvent(LI_MAC_SCROLL_CANCEL, 0.0f, 0.0f);
-        macScrollActive = NO;
-    }
+    [KeyboardSupport releaseAllPressedKeys];
+    [self cancelActiveMacScroll];
     [keyInputField resignFirstResponder];
     keyInputField.backspaceHandler = nil;
     keyInputField.delegate = nil;

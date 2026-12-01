@@ -18,6 +18,7 @@
 #import "TemporaryHost.h"
 #import "TemporaryApp.h"
 #include "Limelight.h"
+#include <stdatomic.h>
 
 @import GameController;
 #if !TARGET_OS_TV
@@ -50,6 +51,12 @@ static __weak ControllerSupport *VLSharedControllerSupport = nil;
     id _mouseDisconnectObserver;
     id _keyboardConnectObserver;
     id _keyboardDisconnectObserver;
+    dispatch_queue_t _mouseHandlerQueue;
+#if !TARGET_OS_TV
+    id _pointerLockObserver;
+    atomic_bool _pointerLocked;
+    atomic_bool _pointerLockUpdatePending;
+#endif
     
     NSLock *_controllerStreamLock;
     NSMutableDictionary *_voidControllers;
@@ -1600,6 +1607,16 @@ double rc_expo(double x, double expo) {
     }
 }
 
+#if !TARGET_OS_TV
+-(void) updateCachedPointerLockState {
+    if (@available(iOS 14.0, *)) {
+        UIWindowScene *scene = StreamFrameViewController.sharedInstance.streamView.window.windowScene;
+        BOOL locked = scene != nil ? scene.pointerLockState.locked : NO;
+        atomic_store_explicit(&_pointerLocked, locked, memory_order_release);
+    }
+}
+#endif
+
 -(void) unregisterMouseCallbacks:(GCMouse*)mouse API_AVAILABLE(ios(14.0)) {
     mouse.mouseInput.mouseMovedHandler = nil;
     
@@ -1615,16 +1632,47 @@ double rc_expo(double x, double expo) {
     mouse.mouseInput.scroll.xAxis.valueChangedHandler = nil;
     mouse.mouseInput.scroll.yAxis.valueChangedHandler = nil;
 #endif
+
+    mouse.handlerQueue = dispatch_get_main_queue();
 }
 
 -(void) registerMouseCallbacks:(GCMouse*) mouse API_AVAILABLE(ios(14.0)) {
+    if (_mouseHandlerQueue != nil) {
+        mouse.handlerQueue = _mouseHandlerQueue;
+    }
+
     if (_captureMouse){
         mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouse, float deltaX, float deltaY) {
 #if !TARGET_OS_TV
-            dispatch_async(dispatch_get_main_queue(), ^{
-                BOOL locked = StreamFrameViewController.sharedInstance.streamView.window.windowScene.pointerLockState.locked;
-                if(!locked) [StreamFrameViewController.sharedInstance setNeedsUpdateOfPrefersPointerLocked];
-            });
+            if (!atomic_load_explicit(&self->_pointerLocked, memory_order_acquire)) {
+                if (!atomic_exchange_explicit(&self->_pointerLockUpdatePending, true, memory_order_acq_rel)) {
+                    __weak typeof(self) weakSelf = self;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        ControllerSupport *strongSelf = weakSelf;
+                        if (!strongSelf) return;
+                        if (@available(iOS 14.0, *)) {
+                            StreamFrameViewController *vc = StreamFrameViewController.sharedInstance;
+                            BOOL locked = vc.streamView.window.windowScene.pointerLockState.locked;
+                            atomic_store_explicit(&strongSelf->_pointerLocked, locked, memory_order_release);
+                            if (!locked && [vc prefersPointerLocked]) {
+                                [vc setNeedsUpdateOfPrefersPointerLocked];
+                            }
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                                ControllerSupport *retrySelf = weakSelf;
+                                if (!retrySelf) return;
+                                if (@available(iOS 14.0, *)) {
+                                    StreamFrameViewController *retryVC = StreamFrameViewController.sharedInstance;
+                                    BOOL retryLocked = retryVC.streamView.window.windowScene.pointerLockState.locked;
+                                    atomic_store_explicit(&retrySelf->_pointerLocked, retryLocked, memory_order_release);
+                                }
+                                atomic_store_explicit(&retrySelf->_pointerLockUpdatePending, false, memory_order_release);
+                            });
+                        } else {
+                            atomic_store_explicit(&strongSelf->_pointerLockUpdatePending, false, memory_order_release);
+                        }
+                    });
+                }
+            }
 #endif
             self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
             self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
@@ -2024,6 +2072,24 @@ double rc_expo(double x, double expo) {
     if([self psGyroEnabledInSetting]) [self updateFinished:_oscController];
 }
 
+- (void)refreshMouseCallbacks {
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+#if !TARGET_OS_TV
+        if ([NSThread isMainThread]) {
+            [self updateCachedPointerLockState];
+        } else {
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf updateCachedPointerLockState];
+            });
+        }
+#endif
+        for (GCMouse *mouse in [GCMouse mice]) {
+            [self registerMouseCallbacks:mouse];
+        }
+    }
+}
+
 -(id)initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate
 {
     self = [super init];
@@ -2044,14 +2110,46 @@ double rc_expo(double x, double expo) {
 #if !TARGET_OS_TV
     _gameSirG8MFiRumbler = [[GameSirG8MFiRumbler alloc] init];
     _kishiRumbler = [[KishiV3ProXLRumbler alloc] init];
+    atomic_init(&_pointerLocked, false);
+    atomic_init(&_pointerLockUpdatePending, false);
 #endif
+    _mouseHandlerQueue = dispatch_queue_create(
+        "com.voidlink.gcmouse.handler",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)
+    );
     
     _captureMouse = (streamConfig.localMousePointerMode == 0);
     if (@available(iOS 14.0, tvOS 14.0, *)) {
-            for (GCMouse* mouse in [GCMouse mice]) {
-                [self registerMouseCallbacks:mouse];
-            }
+#if !TARGET_OS_TV
+        if ([NSThread isMainThread]) {
+            [self updateCachedPointerLockState];
+        } else {
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf updateCachedPointerLockState];
+            });
         }
+        __weak typeof(self) weakSelf = self;
+        _pointerLockObserver = [[NSNotificationCenter defaultCenter] addObserverForName:UIPointerLockStateDidChangeNotification
+                                                                                 object:nil
+                                                                                  queue:[NSOperationQueue mainQueue]
+                                                                             usingBlock:^(NSNotification *note) {
+            ControllerSupport *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (@available(iOS 14.0, *)) {
+                UIWindowScene *streamScene = StreamFrameViewController.sharedInstance.streamView.window.windowScene;
+                UIWindowScene *changedScene = note.userInfo[UIPointerLockStateSceneUserInfoKey];
+                if (streamScene == nil || changedScene == nil || changedScene == streamScene) {
+                    BOOL locked = (changedScene ?: streamScene).pointerLockState.locked;
+                    atomic_store_explicit(&strongSelf->_pointerLocked, locked, memory_order_release);
+                }
+            }
+        }];
+#endif
+        for (GCMouse* mouse in [GCMouse mice]) {
+            [self registerMouseCallbacks:mouse];
+        }
+    }
     
     _controllerConnectObserver = [[NSNotificationCenter defaultCenter] addObserverForName:GCControllerDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
     Log(LOG_I, @"Controller connected!");
@@ -2342,6 +2440,12 @@ double rc_expo(double x, double expo) {
     [[NSNotificationCenter defaultCenter] removeObserver:_mouseDisconnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_keyboardConnectObserver];
     [[NSNotificationCenter defaultCenter] removeObserver:_keyboardDisconnectObserver];
+#if !TARGET_OS_TV
+    if (_pointerLockObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_pointerLockObserver];
+        _pointerLockObserver = nil;
+    }
+#endif
     
     _controllerConnectObserver = nil;
     _controllerDisconnectObserver = nil;

@@ -82,6 +82,7 @@
 -(NSUInteger) getConnectedGamepadCount;
 
 -(void)updateControllerSupport:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate;
+-(void)refreshMouseCallbacks;
 
 -(void) reinitiatePrimaryController;
 -(void)sendNavigationButtonPress;

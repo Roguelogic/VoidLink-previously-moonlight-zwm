@@ -43,6 +43,11 @@ import UIKit
     @objc static private(set) var isDrawing: Bool = false
     @objc static var isTurningToHover:Bool = false
     @objc static private(set) var pencilPausesNativeTouch: Bool = false
+
+    @objc static func resetDrawingState() {
+        isDrawing = false
+        isTurningToHover = false
+    }
     
     @objc static var barrelRollChanged: Bool = false
     
@@ -63,6 +68,8 @@ import UIKit
         case phase3
     }
     private var strokePhase:StrokePhase = .phase1
+    private let penDispatchQueue = DispatchQueue(label: "com.voidlink.pencil-dispatch", qos: .userInteractive)
+    private var lastScheduledDeadline: DispatchTime = .now()
     
     private func getStrokePhase(sampleIndex:Int32) -> StrokePhase {
         if sampleIndex > phase2StrokeSampleIndexEnd {
@@ -256,9 +263,17 @@ import UIKit
                  .cancelled where PencilHandler.pencilAndHoverMode == .pencilToMouse:
                 streamView.updateCursorLocation(location, isMouse: false)
                 LiSendMouseButtonEvent(CChar(BUTTON_ACTION_RELEASE), BUTTON_LEFT)
+                PencilHandler.isDrawing = false
+                DispatchQueue.main.async {
+                    StreamFrameViewController.sharedInstance()?.setNeedsUpdateOfPrefersPointerLocked()
+                }
             case .ended where PencilHandler.pencilAndHoverMode == .pencilToTouch,
                  .cancelled where PencilHandler.pencilAndHoverMode == .pencilToTouch:
                 LiSendTouchEvent(UInt8(LI_TOUCH_EVENT_UP), 666666, Float(normalizedLocation.x), Float(normalizedLocation.y), 0, 0, 0, 0)
+                PencilHandler.isDrawing = false
+                DispatchQueue.main.async {
+                    StreamFrameViewController.sharedInstance()?.setNeedsUpdateOfPrefersPointerLocked()
+                }
             default:
                 break
             }
@@ -357,8 +372,8 @@ import UIKit
         
         var tickMoment: TimeInterval = 0
         var previousTimeStamp: TimeInterval = 0
-        var delay:TimeInterval = 0
-        var dispatchMoment: DispatchTime = .now()
+        let dispatchMoment: DispatchTime = .now()
+        var finalDeadline: DispatchTime = dispatchMoment
         
         phase2IndexCount = phase2StrokeSampleIndexEnd - phase1StrokeSampleIndexEnd
 
@@ -429,49 +444,75 @@ import UIKit
                 eventType = UInt8(LI_TOUCH_EVENT_HOVER)
             }
 
-            delay = manualTick ? 0.0086 : 0.0086
-            delay = eventType == UInt8(LI_TOUCH_EVENT_UP) ? delay : 0
-            
             if previousTimeStamp == 0 {
                 previousTimeStamp = touch.timestamp
                 tickMoment = 0
-                dispatchMoment = .now()
-            }
-            else {
+            } else {
                 tickMoment += (manualTick ? tickInterval : touch.timestamp - previousTimeStamp)
+                previousTimeStamp = touch.timestamp
             }
             
             let sendableForce = strokePhase == .phase2 ? equalizedForce : targetForce
             let sendableNormalizedLocation = normalizedLocation
+            let sendAsHover = (strokePhase == .phase1 && pencilTickEnabled)
+            let rotation = getRotation(fromAzimuthAngle: Float(azimuth))
+            let tilt = getTilt(fromAltitudeAngle: Float(altitude))
+            let latestNormalized = latestNormalizedLocation
+            let isTouchEnding = (touch.phase == .ended || touch.phase == .cancelled)
 
-            DispatchQueue.global().asyncAfter(deadline: dispatchMoment + tickMoment + delay) {
-                /*
-                if PencilHandler.autoHoverEnabled, eventType == UInt8(LI_TOUCH_EVENT_DOWN) {
-                    LiSendPenEvent(UInt8(LI_TOUCH_EVENT_HOVER_LEAVE), UInt8(LI_TOOL_TYPE_PEN), 0, Float(normalizedLocation.x), Float(normalizedLocation.y), 0, 0, 0, self.getRotation(fromAzimuthAngle: Float(azimuth)), self.getTilt(fromAltitudeAngle: Float(altitude)))
+            let sendBlock = {
+                if !sendAsHover {
+                    LiSendPenEventWithBarrelRoll(eventType, UInt8(LI_TOOL_TYPE_PEN), 0, Float(sendableNormalizedLocation.x), Float(sendableNormalizedLocation.y), sendableForce, 0, 0, rotation, tilt, barrelRoll)
+                } else {
+                    LiSendPenEventWithBarrelRoll(UInt8(LI_TOUCH_EVENT_HOVER), UInt8(LI_TOOL_TYPE_PEN), 0, Float(sendableNormalizedLocation.x), Float(sendableNormalizedLocation.y), 0, 0, 0, rotation, tilt, barrelRoll)
                 }
-                */
-                
-                if self.strokePhase != .phase1 || !self.pencilTickEnabled {LiSendPenEventWithBarrelRoll(eventType, UInt8(LI_TOOL_TYPE_PEN), 0, Float(sendableNormalizedLocation.x), Float(sendableNormalizedLocation.y), sendableForce, 0, 0, self.getRotation(fromAzimuthAngle: Float(azimuth)), self.getTilt(fromAltitudeAngle: Float(altitude)), barrelRoll)}
-                else {
-                    LiSendPenEventWithBarrelRoll(UInt8(LI_TOUCH_EVENT_HOVER), UInt8(LI_TOOL_TYPE_PEN), 0, Float(sendableNormalizedLocation.x), Float(sendableNormalizedLocation.y), 0, 0, 0, self.getRotation(fromAzimuthAngle: Float(azimuth)), self.getTilt(fromAltitudeAngle: Float(altitude)), barrelRoll)
-                }
-                
-                if eventType == UInt8(LI_TOUCH_EVENT_UP) {
+
+                if isTouchEnding {
                     PencilHandler.isDrawing = false
-                    PencilHandler.isTurningToHover = true
-                    if PencilHandler.pencilAndHoverMode == .hoverDisabled || !PencilHandler.hoverSupported {
-                        LiSendPenEventWithBarrelRoll(UInt8(LI_TOUCH_EVENT_HOVER), UInt8(LI_TOOL_TYPE_PEN), 0, Float(self.latestNormalizedLocation.x), Float(self.latestNormalizedLocation.y), 0, 0, 0, self.getRotation(fromAzimuthAngle: Float(azimuth)), self.getTilt(fromAltitudeAngle: Float(altitude)), barrelRoll)
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.0086){
-                            if !PencilHandler.isDrawing {
-                                LiSendPenEventWithBarrelRoll(UInt8(LI_TOUCH_EVENT_HOVER_LEAVE), UInt8(LI_TOOL_TYPE_PEN), 0, Float(self.latestNormalizedLocation.x), Float(self.latestNormalizedLocation.y), 0, 0, 0, self.getRotation(fromAzimuthAngle: Float(azimuth)), self.getTilt(fromAltitudeAngle: Float(altitude)), barrelRoll)
+                    DispatchQueue.main.async {
+                        StreamFrameViewController.sharedInstance()?.setNeedsUpdateOfPrefersPointerLocked()
+                    }
+                    if eventType == UInt8(LI_TOUCH_EVENT_UP) {
+                        PencilHandler.isTurningToHover = true
+                        if PencilHandler.pencilAndHoverMode == .hoverDisabled || !PencilHandler.hoverSupported {
+                            LiSendPenEventWithBarrelRoll(UInt8(LI_TOUCH_EVENT_HOVER), UInt8(LI_TOOL_TYPE_PEN), 0, Float(latestNormalized.x), Float(latestNormalized.y), 0, 0, 0, rotation, tilt, barrelRoll)
+                            self.penDispatchQueue.asyncAfter(deadline: .now() + 0.0086) {
+                                if !PencilHandler.isDrawing {
+                                    LiSendPenEventWithBarrelRoll(UInt8(LI_TOUCH_EVENT_HOVER_LEAVE), UInt8(LI_TOOL_TYPE_PEN), 0, Float(latestNormalized.x), Float(latestNormalized.y), 0, 0, 0, rotation, tilt, barrelRoll)
+                                }
                             }
                         }
                     }
                 }
             }
+
+            let now = DispatchTime.now()
+            if eventType == UInt8(LI_TOUCH_EVENT_UP) {
+                if now.uptimeNanoseconds >= lastScheduledDeadline.uptimeNanoseconds {
+                    lastScheduledDeadline = now
+                    finalDeadline = now
+                    sendBlock()
+                } else {
+                    let deadline = lastScheduledDeadline
+                    finalDeadline = deadline
+                    penDispatchQueue.asyncAfter(deadline: deadline, execute: sendBlock)
+                }
+            } else {
+                let targetDeadline = dispatchMoment + tickMoment
+                if tickMoment <= 0 && now.uptimeNanoseconds >= lastScheduledDeadline.uptimeNanoseconds {
+                    lastScheduledDeadline = now
+                    finalDeadline = now
+                    sendBlock()
+                } else {
+                    let effective = targetDeadline.uptimeNanoseconds > lastScheduledDeadline.uptimeNanoseconds ? targetDeadline : lastScheduledDeadline
+                    lastScheduledDeadline = effective
+                    finalDeadline = effective
+                    penDispatchQueue.asyncAfter(deadline: effective, execute: sendBlock)
+                }
+            }
         }
-        
-        return dispatchMoment + tickMoment + delay
+
+        return finalDeadline
     }
     
     @objc public func switchPencilHover(){

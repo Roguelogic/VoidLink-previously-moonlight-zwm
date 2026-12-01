@@ -12,6 +12,45 @@
 
 @implementation KeyboardSupport
 
+static NSMutableSet<NSNumber *> *pressedHardwareKeyCodes(void) {
+    static NSMutableSet<NSNumber *> *keys;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = [NSMutableSet set];
+    });
+    return keys;
+}
+
++ (void)trackKeyCode:(short)keyCode down:(BOOL)down {
+    // Do not synthetically track/release CapsLock (0x14): iPadOS hardware-latched
+    // CapsLock emits key-up on the next press, and Vibepollo treats a delayed key-up
+    // (>350ms) as an input-source toggle.
+    if (keyCode == 0x14) {
+        return;
+    }
+    @synchronized([KeyboardSupport class]) {
+        if (down) {
+            [pressedHardwareKeyCodes() addObject:@(keyCode)];
+        } else {
+            [pressedHardwareKeyCodes() removeObject:@(keyCode)];
+        }
+    }
+}
+
++ (void)releaseAllPressedKeys {
+    NSSet<NSNumber *> *keysToRelease = nil;
+    @synchronized([KeyboardSupport class]) {
+        NSMutableSet<NSNumber *> *keys = pressedHardwareKeyCodes();
+        if (keys.count > 0) {
+            keysToRelease = [keys copy];
+            [keys removeAllObjects];
+        }
+    }
+    for (NSNumber *keyCodeNumber in keysToRelease) {
+        LiSendKeyboardEvent(0x8000 | [keyCodeNumber shortValue], KEY_ACTION_UP, 0);
+    }
+}
+
 + (BOOL)sendKeyEventForPress:(UIPress*)press down:(BOOL)down API_AVAILABLE(ios(13.4)) {
     if (press.key != nil) {
         return [KeyboardSupport sendKeyEvent:press.key down:down];
@@ -38,10 +77,12 @@
         
         bool physicalGamepadConnected = ControllerUtil.activeStreamingGCControllers.count>0;
         // dispatch_after(dispatch_time(DISPATCH_TIME_NOW, physicalGamepadConnected ? 0.005*NSEC_PER_SEC : 0), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            if(!physicalGamepadConnected)
+            if(!physicalGamepadConnected) {
+                [KeyboardSupport trackKeyCode:keyCode down:down];
                 LiSendKeyboardEvent(0x8000 | keyCode,
                                     down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
                                     0);
+            }
         // });
         
         return YES;
@@ -265,6 +306,7 @@
         }
     }
     
+    [KeyboardSupport trackKeyCode:keyCode down:down];
     LiSendKeyboardEvent(0x8000 | keyCode,
                         down ? KEY_ACTION_DOWN : KEY_ACTION_UP,
                         modifierFlags);

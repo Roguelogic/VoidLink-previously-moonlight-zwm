@@ -38,13 +38,11 @@
     NSMutableArray<CAShapeLayer *> * trackPointPool;
 
     NSMutableDictionary *pointerObjDict;
+    NSMutableDictionary<NSNumber *, NSValue *> *lastSentCoordsDict;
 
     CGFloat slideGestureVerticalThreshold;
     CGFloat screenWidthWithThreshold;
     CGFloat _edgeTolerance;
-    
-    
-    int64_t moveEventIntervalNSec;
 }
 
 - (id)initWithView:(StreamView*)view settings:(TemporarySettings*)settings profile:(OSCProfile *)profile{
@@ -52,7 +50,6 @@
     self->streamView = view;
 
     self->activateCoordSelector = profile.pointerVelocityModeDivider != 1.0;
-    self->moveEventIntervalNSec =  (int64_t)(settings.touchMoveEventInterval.intValue * 1000);;
     
     self->pointerIdDict = [NSMutableDictionary dictionary];
     self->pointerIdPool = [NSMutableSet set];
@@ -88,6 +85,7 @@
     }
     
     self->pointerObjDict = [NSMutableDictionary dictionary];
+    self->lastSentCoordsDict = [NSMutableDictionary dictionary];
     
     _edgeTolerance = settings.edgeSlidingSensitivity.floatValue;
     slideGestureVerticalThreshold = CGRectGetHeight([[PublicUtils currentScreen] bounds]) * 0.4;
@@ -149,23 +147,27 @@
 }
 
 // generate & populate pointerId into NSDict & NSSet, called in touchesBegan
-- (void)handleTouchDown:(UITouch*)touch{
+- (BOOL)handleTouchDown:(UITouch*)touch{
+    StreamView *view = streamView;
+    if (!view) return NO;
     //populate pointerId
     NSNumber* touchAddrObj = @((uintptr_t)touch);
+    if (pointerIdDict[touchAddrObj]) return NO;
     unassignedPointerIds = [pointerIdPool mutableCopy]; //reset unassignedPointerIds
     [unassignedPointerIds minusSet:activePointerIds];
-    NSNumber* pointerIdObj = @([[unassignedPointerIds anyObject] unsignedIntValue]);
+    NSNumber* pointerIdObj = unassignedPointerIds.anyObject;
+    if (!pointerIdObj) return NO;
     [pointerIdDict setObject:pointerIdObj forKey:touchAddrObj];
     [activePointerIds addObject:pointerIdObj];
     
     //check if touch point is spawned on the left or right upper half screen edges, event to remote PC. this is for better handling in-stream slide gesture
-    CGPoint initialPoint = [touch locationInView:self->streamView];
-    UIView *edgeReferenceView = streamView;
-    slideGestureVerticalThreshold = CGRectGetHeight(edgeReferenceView.bounds) * 0.4;
-    screenWidthWithThreshold = CGRectGetWidth(edgeReferenceView.bounds) - _edgeTolerance;
+    CGPoint initialPoint = [touch locationInView:view];
+    slideGestureVerticalThreshold = CGRectGetHeight(view.bounds) * 0.4;
+    screenWidthWithThreshold = CGRectGetWidth(view.bounds) - _edgeTolerance;
     if(initialPoint.y < slideGestureVerticalThreshold && (initialPoint.x < _edgeTolerance || initialPoint.x > screenWidthWithThreshold)) {
         [blacklistedTouches addObject:touchAddrObj];
     }
+    return YES;
 }
 
 // remove pointerId in touchesEnded or touchesCancelled
@@ -181,112 +183,141 @@
 
 // 从字典中获取UITouch事件对应的pointerId
 // called in method of sendTouchEvent
-- (uint8_t) retrievePointerIdFromDict:(UITouch*)touch{
-    return [[pointerIdDict objectForKey:@((uintptr_t)touch)] unsignedIntValue];
+- (NSNumber *)retrievePointerIdFromDict:(UITouch*)touch{
+    return [pointerIdDict objectForKey:@((uintptr_t)touch)];
 }
 
 
 - (void)sendTouchEvent:(UITouch*)touch withTouchtype:(uint8_t)touchType{
     //if(touchPointSpawnedAtUpperScreenEdge && touchType != LI_TOUCH_EVENT_UP) return; //  we're done here. this touch event will not be sent to the remote PC. and this must be checked after coord selector finishes populating new relative coords, or the app will crash    
-    if(!touch) return;
+    StreamView *view = streamView;
+    if (!touch || !view) return;
 
-    if([blacklistedTouches containsObject:@((uintptr_t)touch)]) return;
+    if ([blacklistedTouches containsObject:@((uintptr_t)touch)]) return;
+    NSNumber *pointerIdObj = [self retrievePointerIdFromDict:touch];
+    if (!pointerIdObj) return;
+    uint8_t pointerId = pointerIdObj.unsignedCharValue;
     
-    CGPoint targetCoords;
-    //NSLog(@"selecting coords: %d", touch.phase == UITouchPhaseMoved);
-    // NSLog(@"excluded count: %d", (uint32_t)[excludedPointerIds count]);
-    
-    targetCoords = activateCoordSelector ? [self selectCoordsFor:touch] : [touch locationInView:streamView];
+    CGPoint targetCoords = activateCoordSelector ? [self selectCoordsFor:touch] : [touch locationInView:view];
 
-    StreamInputGeometry geometry = streamView.inputGeometry;
+    StreamInputGeometry geometry = view.inputGeometry;
     CGSize videoSize = geometry.videoRect.size;
     if (videoSize.width <= 0 || videoSize.height <= 0) return;
     CGPoint location = [self adjustCoordinatesForVideoArea:targetCoords geometry:geometry];
     CGFloat normalizedX = location.x / videoSize.width;
     CGFloat normalizedY = location.y / videoSize.height;
-    uint8_t pointerId = [self retrievePointerIdFromDict:touch];
 
     NativeTouchPointer *pointer = [self getPointerObjFromDict:touch];
-    if(pointer != nil && pointer.needResetCoords){ // access whether the current pointer has reached the boundary, and need a coord reset.
+    NSNumber *pointerKey = @(pointerId);
+    if (pointer != nil && pointer.needResetCoords) { // access whether the current pointer has reached the boundary, and need a coord reset.
         LiSendTouchEvent(LI_TOUCH_EVENT_UP, pointerId, normalizedX, normalizedY, 0, 0, 0, 0);  //event must sent from the lowest level directy by LiSendTouchEvent to simulate continous dragging to another point on screen
         LiSendTouchEvent(LI_TOUCH_EVENT_DOWN, pointerId, 0.3, 0.4, 0, 0, 0, 0);
-    }else LiSendTouchEvent(touchType, pointerId, normalizedX, normalizedY,(touch.force / touch.maximumPossibleForce) / sin(touch.altitudeAngle),0.0f, 0.0f,[self getRotationFromAzimuthAngle:[touch azimuthAngleInView:streamView]]);
+        lastSentCoordsDict[pointerKey] = [NSValue valueWithCGPoint:CGPointMake(0.3, 0.4)];
+    } else {
+        if (touchType == LI_TOUCH_EVENT_MOVE) {
+            NSValue *prevVal = lastSentCoordsDict[pointerKey];
+            if (prevVal != nil) {
+                CGPoint prev = prevVal.CGPointValue;
+                if (fabs(normalizedX - prev.x) < 1e-5 && fabs(normalizedY - prev.y) < 1e-5) {
+                    return;
+                }
+            }
+        }
+        if (touchType == LI_TOUCH_EVENT_UP || touchType == LI_TOUCH_EVENT_CANCEL) {
+            [lastSentCoordsDict removeObjectForKey:pointerKey];
+        } else if (touchType == LI_TOUCH_EVENT_DOWN || touchType == LI_TOUCH_EVENT_MOVE) {
+            lastSentCoordsDict[pointerKey] = [NSValue valueWithCGPoint:CGPointMake(normalizedX, normalizedY)];
+        }
+        CGFloat sinAlt = sin(touch.altitudeAngle);
+        CGFloat pressure = (touch.maximumPossibleForce > 0 && sinAlt > 0)
+            ? ((touch.force / touch.maximumPossibleForce) / sinAlt)
+            : 0.0;
+        LiSendTouchEvent(touchType, pointerId, normalizedX, normalizedY, isfinite(pressure) ? pressure : 0.0f,
+                         0.0f, 0.0f, [self getRotationFromAzimuthAngle:[touch azimuthAngleInView:view]]);
+    }
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        for (UITouch* touch in touches){
-            // continue to the next loop if current touch is already captured by OSC. works only in regular native touch
-            [self handleTouchDown:touch]; //generate & populate pointerId
-            if(self->activateCoordSelector) [self populatePointerObjIntoDict:touch];
-            [self sendTouchEvent:touch withTouchtype:LI_TOUCH_EVENT_DOWN];
+    StreamView *view = streamView;
+    if (trackPointEnabled) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+    }
+    for (UITouch* touch in touches){
+        if (![self handleTouchDown:touch]) continue; //generate & populate pointerId
+        if (activateCoordSelector) [self populatePointerObjIntoDict:touch];
+        [self sendTouchEvent:touch withTouchtype:LI_TOUCH_EVENT_DOWN];
+        if (trackPointEnabled && view) {
+            NSNumber *pointerIdObj = [self retrievePointerIdFromDict:touch];
+            NSUInteger index = pointerIdObj.unsignedIntegerValue;
+            if (pointerIdObj && index < trackPointPool.count) {
+                CAShapeLayer* trackPoint = trackPointPool[index];
+                trackPoint.position = [touch locationInView:view];
+                trackPoint.hidden = NO;
+            }
         }
-        
-        if(self->trackPointEnabled){
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [CATransaction begin];
-                [CATransaction setDisableActions:YES];
-                for (UITouch* touch in touches){
-                    uint8_t pointerId = [self retrievePointerIdFromDict:touch];
-                    CAShapeLayer* trackPoint = self->trackPointPool[pointerId];
-                    trackPoint.position = [touch locationInView:self->streamView];
-                    trackPoint.hidden = false;
-                }
-                [CATransaction commit];
-            });
-        }
-    });
+    }
+    if (trackPointEnabled) {
+        [CATransaction commit];
+    }
 }
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, moveEventIntervalNSec), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        for (UITouch* touch in touches){
-            if(self->activateCoordSelector) [self updatePointerObjInDict:touch];
-            [self sendTouchEvent:touch withTouchtype:LI_TOUCH_EVENT_MOVE];
-            [[self getPointerObjFromDict:touch] doesNeedResetCoords];
-        }
-    });
-    
-    if(self->trackPointEnabled){
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [CATransaction begin];
-            [CATransaction setDisableActions:YES];
-            for (UITouch* touch in touches){
-                uint8_t pointerId = [self retrievePointerIdFromDict:touch];
-                CAShapeLayer* trackPoint = self->trackPointPool[pointerId];
-                trackPoint.position = [touch locationInView:self->streamView];
+    StreamView *view = streamView;
+    if (trackPointEnabled) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+    }
+    for (UITouch* touch in touches){
+        NSNumber *pointerIdObj = [self retrievePointerIdFromDict:touch];
+        if (!pointerIdObj) continue;
+        if (activateCoordSelector) [self updatePointerObjInDict:touch];
+        [self sendTouchEvent:touch withTouchtype:LI_TOUCH_EVENT_MOVE];
+        [[self getPointerObjFromDict:touch] doesNeedResetCoords];
+        if (trackPointEnabled && view) {
+            NSUInteger index = pointerIdObj.unsignedIntegerValue;
+            if (index < trackPointPool.count) {
+                CAShapeLayer* trackPoint = trackPointPool[index];
+                trackPoint.position = [touch locationInView:view];
             }
-            [CATransaction commit];
-        });
+        }
+    }
+    if (trackPointEnabled) {
+        [CATransaction commit];
+    }
+}
+
+- (void)endTouches:(NSSet *)touches withEvent:(UIEvent *)event touchType:(uint8_t)touchType {
+    if (trackPointEnabled) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+    }
+    for (UITouch* touch in touches){
+        NSNumber *pointerIdObj = [self retrievePointerIdFromDict:touch];
+        if (!pointerIdObj) continue;
+        [self sendTouchEvent:touch withTouchtype:touchType]; //send touch event before remove pointerId
+        if (trackPointEnabled) {
+            NSUInteger index = pointerIdObj.unsignedIntegerValue;
+            if (index < trackPointPool.count) {
+                CAShapeLayer* trackPoint = trackPointPool[index];
+                trackPoint.hidden = YES;
+            }
+        }
+        [self removePointerId:touch];
+        if (activateCoordSelector) [self removePointerObjFromDict:touch];
+        [blacklistedTouches removeObject:@((uintptr_t)touch)];
+    }
+    if (trackPointEnabled) {
+        [CATransaction commit];
     }
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, moveEventIntervalNSec), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        for (UITouch* touch in touches){
-            [self sendTouchEvent:touch withTouchtype:LI_TOUCH_EVENT_UP]; //send touch event before remove pointerId
-            
-            if(self->trackPointEnabled){
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    uint8_t pointerId = [self retrievePointerIdFromDict:touch];
-                    CAShapeLayer* trackPoint = self->trackPointPool[pointerId];
-                    [CATransaction begin];
-                    [CATransaction setDisableActions:YES];
-                    trackPoint.hidden = true;
-                    [CATransaction commit];
-                    [self removePointerId:touch];
-                });
-            }
-            else [self removePointerId:touch];
-            
-            if(self->activateCoordSelector) [self removePointerObjFromDict:touch];
-            [self->blacklistedTouches removeObject:@((uintptr_t)touch)];
-        }
-    });
+    [self endTouches:touches withEvent:event touchType:LI_TOUCH_EVENT_UP];
 }
 
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
-    [self touchesEnded:touches withEvent:event];
+    [self endTouches:touches withEvent:event touchType:LI_TOUCH_EVENT_CANCEL];
 }
 
 
@@ -318,6 +349,33 @@
     return pointer.useRelativeCoords ? pointer.latestRelativePoint : pointer.latestPoint;
 }
 
+- (void)resetActiveTouches {
+    if (activePointerIds.count > 0) {
+        LiSendTouchEvent(LI_TOUCH_EVENT_CANCEL_ALL, 0, 0, 0, 0, 0, 0, 0);
+    }
+    [pointerIdDict removeAllObjects];
+    [activePointerIds removeAllObjects];
+    [pointerObjDict removeAllObjects];
+    [blacklistedTouches removeAllObjects];
+    [lastSentCoordsDict removeAllObjects];
+    if (trackPointEnabled) {
+        NSArray<CAShapeLayer *> *layers = trackPointPool;
+        void (^hideLayers)(void) = ^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            for (CAShapeLayer *layer in layers) {
+                layer.hidden = YES;
+            }
+            [CATransaction commit];
+        };
+        if (NSThread.isMainThread) {
+            hideLayers();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), hideLayers);
+        }
+    }
+}
+
 - (void)dealloc{
     NSLog(@"dealloc purePativeTouchHanlder %f", CACurrentMediaTime());
     pointerIdDict = nil;
@@ -325,8 +383,17 @@
     pointerIdPool= nil;
     unassignedPointerIds = nil;
     blacklistedTouches = nil;
-    for(CAShapeLayer* layer in trackPointPool){
-        [layer removeFromSuperlayer];
+    lastSentCoordsDict = nil;
+    NSArray<CAShapeLayer *> *layers = trackPointPool;
+    void (^removeLayers)(void) = ^{
+        for (CAShapeLayer *layer in layers) {
+            [layer removeFromSuperlayer];
+        }
+    };
+    if (NSThread.isMainThread) {
+        removeLayers();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), removeLayers);
     }
     trackPointPool = nil;
     pointerObjDict = nil;

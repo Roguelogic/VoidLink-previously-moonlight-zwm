@@ -149,7 +149,9 @@ import UIKit
             macIntervalCount += 1
             let start = macDecisionStart ?? previous
             macDecisionStart = start
-            guard macIntervalCount == macDecisionIntervals else {
+            let clearPinch = macSeparationTravel >= 8.0 && macSeparationTravel - macMidpointTravel >= 4.0
+            let clearScroll = macMidpointTravel >= 8.0 && macSeparationTravel < macMidpointTravel * 0.35
+            guard macIntervalCount >= macDecisionIntervals || clearPinch || clearScroll else {
                 if macRotationReady {
                     sendMacRotation(from: previous, to: sample)
                 }
