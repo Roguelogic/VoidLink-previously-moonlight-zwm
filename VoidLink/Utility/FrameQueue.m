@@ -78,6 +78,7 @@
         _queueSizeHistory  = [[FloatBuffer alloc] initWithCapacity:64];
         _lock              = OS_UNFAIR_LOCK_INIT;
         _paused            = YES; // caller will call start()
+        _latestFrameOnly   = NO;
 
 	    // ring buffer
 	    _capacity = _maxCapacity;
@@ -154,33 +155,45 @@
 
 - (int)_unsafeEnqueue:(Frame *)frame withDropTarget:(int)frameDropTarget {
     int dropCount = 0;
-    // Never overflow the ring buffer even if consecutive IDR frames arrive faster than consumption.
-    if (_count >= _capacity) {
-        Frame *oldest = [self _popFrame];
-        [oldest setDurationFromNext:[self _peekFrame]];
-        [self _noteDroppedFrame:oldest];
-        dropCount = 1;
-    }
-    // Always accept IDR frames, allow exceeding HWM
-    if (frame.frameType == FRAME_TYPE_IDR || _count < frameDropTarget) {
+    if (_latestFrameOnly) {
+        // Mailbox mode: drop all older decoded frames so rendering always consumes the newest frame.
+        while (_count > 0) {
+            Frame *oldest = [self _popFrame];
+            [oldest setDurationFromNext:(_count > 0 ? [self _peekFrame] : frame)];
+            [self _noteDroppedFrame:oldest];
+            dropCount++;
+        }
         [self _pushFrame:frame];
         _droppedLast = NO;
     } else {
-        if (!_droppedLast) {
-			// alternate between: drop newest...
-            [self _noteDroppedFrame:frame];
+        // Never overflow the ring buffer even if consecutive IDR frames arrive faster than consumption.
+        if (_count >= _capacity) {
+            Frame *oldest = [self _popFrame];
+            [oldest setDurationFromNext:[self _peekFrame]];
+            [self _noteDroppedFrame:oldest];
             dropCount = 1;
-            _droppedLast = YES;
-        } else {
-            // and: drop oldest & enqueue new
-            if ([self _peekFrame].frameType != FRAME_TYPE_IDR) {
-				Frame *oldest = [self _popFrame];
-                [oldest setDurationFromNext:[self _peekFrame]];
-                [self _noteDroppedFrame:oldest];
-                dropCount = 1;
-            }
+        }
+        // Always accept IDR frames, allow exceeding HWM
+        if (frame.frameType == FRAME_TYPE_IDR || _count < frameDropTarget) {
             [self _pushFrame:frame];
             _droppedLast = NO;
+        } else {
+            if (!_droppedLast) {
+                // alternate between: drop newest...
+                [self _noteDroppedFrame:frame];
+                dropCount = 1;
+                _droppedLast = YES;
+            } else {
+                // and: drop oldest & enqueue new
+                if ([self _peekFrame].frameType != FRAME_TYPE_IDR) {
+                    Frame *oldest = [self _popFrame];
+                    [oldest setDurationFromNext:[self _peekFrame]];
+                    [self _noteDroppedFrame:oldest];
+                    dropCount = 1;
+                }
+                [self _pushFrame:frame];
+                _droppedLast = NO;
+            }
         }
     }
 	// regardless of drop status, every enqueue is a frame
@@ -250,7 +263,7 @@
 
 // Allows the render loop to wait if the queue is empty
 - (void)waitForEnqueue {
-    while (!self.paused && [self isEmpty]) {
+    while (!self.paused && [self isEmpty] && ![NSThread currentThread].isCancelled) {
         dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1f * NSEC_PER_SEC)); // 100ms
         dispatch_semaphore_wait(_frameSemaphore, timeout);
     }
@@ -392,6 +405,7 @@
     // Drop any frames left over from a previous renderer session; feeding them to a
     // renderer with a different backend or video format can crash it.
     [self clear];
+    _latestFrameOnly = NO;
     self.paused = NO;
     Log(LOG_I, @"FrameQueue started");
 }

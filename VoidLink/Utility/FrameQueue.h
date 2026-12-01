@@ -27,6 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) int highWaterMark;
 @property (nonatomic, readonly) int maxCapacity;
 @property (atomic) BOOL paused;
+@property (atomic) BOOL latestFrameOnly;
 - (void)dequeueWithTimeout:(CFTimeInterval)timeout
                 completion:(void (^)(Frame *frame))completion;
 

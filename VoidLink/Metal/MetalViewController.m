@@ -21,6 +21,9 @@
     MetricsHandler _metricsHandler;
     CADisplayLink *_displayLink;
     BOOL _frameSlotAcquired;
+    NSCondition *_pauseCondition;
+    BOOL _isPaused;
+    BOOL _isShuttingDown;
 }
 
 - (nonnull instancetype)initWithFrame:(CGRect)bounds framerate:(float)framerate settings:(TemporarySettings* )settings metricsHandler:(MetricsHandler)metricsHandler {
@@ -31,6 +34,7 @@
         _framerate = framerate;
         _currentSettings = settings;
         _metricsHandler = metricsHandler;
+        _pauseCondition = [[NSCondition alloc] init];
     }
     return self;
 }
@@ -91,8 +95,9 @@
     Log(LOG_I, @"[MetalViewController] viewDidLoad, created renderer: %@", renderer);
 
     // Initialize the renderer-dependent view properties.
+    FramePacingMode framePacingMode = (FramePacingMode)[_currentSettings.framePacingMode integerValue];
     view.metalLayer.pixelFormat = renderer.colorPixelFormat;
-    view.metalLayer.maximumDrawableCount = 3;
+    view.metalLayer.maximumDrawableCount = (framePacingMode == FramePacingModeOff) ? 2 : 3;
 
     // We need a no-op displaylink timer or iOS can decide to run at 60fps
     // The overhead from this should be minimal.
@@ -110,6 +115,21 @@
 }
 
 - (void)waitToRenderTo:(nonnull CAMetalLayer *)layer {
+    [_pauseCondition lock];
+    while (_isPaused && !_isShuttingDown && ![NSThread currentThread].isCancelled) {
+        [_pauseCondition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
+    }
+    BOOL shuttingDown = _isShuttingDown || [NSThread currentThread].isCancelled;
+    [_pauseCondition unlock];
+
+    if (shuttingDown) {
+        _frameSlotAcquired = NO;
+        if (![NSThread currentThread].isCancelled) {
+            usleep(5000);
+        }
+        return;
+    }
+
     // Snapshot into a strong local: shutdown (main thread) can nil _renderer while
     // the render thread is inside this method.
     MetalVideoRenderer *renderer = _renderer;
@@ -117,6 +137,7 @@
     // Skip waiting when renderer is paused or gone
     if (!renderer || renderer.isStopping) {
         _frameSlotAcquired = NO;
+        usleep(5000);
         return;
     }
 
@@ -126,6 +147,10 @@
 
     if (_frameSlotAcquired) {
         [_frameQueue waitForEnqueue];
+        if (_isShuttingDown || [NSThread currentThread].isCancelled || renderer.isStopping || _renderer != renderer) {
+            [renderer releaseFrameSlot];
+            _frameSlotAcquired = NO;
+        }
     }
 }
 
@@ -134,13 +159,14 @@
     if (!_frameSlotAcquired) {
         return;
     }
+    _frameSlotAcquired = NO;
     // Snapshot for the same reason as in waitToRenderTo
     MetalVideoRenderer *renderer = _renderer;
     if (!renderer) {
         return;
     }
-    CFTimeInterval timeout = (1.0f / _framerate) - renderer.averageGPUTime;
-    Frame *frame = [_frameQueue dequeueWithTimeoutSync:timeout];
+    // waitToRenderTo: already waited on [_frameQueue waitForEnqueue], so dequeue immediately without polling.
+    Frame *frame = [_frameQueue dequeue];
 
     if (!renderer.isStopping) {
         // Only render if not paused
@@ -149,13 +175,11 @@
                 [renderer renderFrame:frame toLayer:layer];
             //}
         } else {
-            dispatch_semaphore_signal([renderer inFlightSemaphore]);
+            [renderer releaseFrameSlot];
         }
     } else {
-        // When paused, we still dequeue frames to prevent accumulation
-        // but don't render them. Also sleep a bit to reduce CPU usage
-        dispatch_semaphore_signal([renderer inFlightSemaphore]);
-        usleep(100000);
+        // When paused, release the in-flight slot and let waitToRenderTo: park on _pauseCondition.
+        [renderer releaseFrameSlot];
     }
 }
 
@@ -164,19 +188,31 @@
 }
 
 - (void)pauseRendering {
+    [_pauseCondition lock];
+    _isPaused = YES;
+    [_pauseCondition unlock];
+
     if (_displayLink) {
         _displayLink.paused = YES;
     }
     if (_renderer) {
         _renderer.isStopping = YES;
     }
+    [_frameQueue clear];
     Log(LOG_I, @"[MetalViewController] Rendering paused");
 }
 
 - (void)resumeRendering {
+    [_frameQueue clear];
     if (_renderer) {
         _renderer.isStopping = NO;
     }
+
+    [_pauseCondition lock];
+    _isPaused = NO;
+    [_pauseCondition broadcast];
+    [_pauseCondition unlock];
+
     if (_displayLink) {
         _displayLink.paused = NO;
     }
@@ -192,23 +228,32 @@
 }
 
 - (void)shutdown {
+    [_pauseCondition lock];
+    _isPaused = NO;
+    _isShuttingDown = YES;
+    [_pauseCondition broadcast];
+    [_pauseCondition unlock];
+
     if (_displayLink) {
         [_displayLink invalidate];
         _displayLink = nil;
     }
 
-    // Stop the renderer before the render thread: isStopping makes the thread's
-    // renderFrame return early, so it can't enter the dispatch_sync-to-main path
-    // while we wait for it below.
+    // Stop rendering and join the render thread before tearing down the renderer so
+    // an acquired semaphore slot can always be returned cleanly.
     if (_renderer) {
-        [_renderer shutdown];
-        _renderer = nil;
+        _renderer.isStopping = YES;
     }
 
     if (_metalView) {
-        _metalView.delegate = nil;
         [_metalView shutdown];
+        _metalView.delegate = nil;
         _metalView = nil;
+    }
+
+    if (_renderer) {
+        [_renderer shutdown];
+        _renderer = nil;
     }
 }
 

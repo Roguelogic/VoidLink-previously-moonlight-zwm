@@ -14,6 +14,8 @@
 
 #include "Limelight.h"
 
+typedef void (*VLDecodeBufferFreeBlock)(void *refCon, void *doomedMemoryBlock, size_t sizeInBytes);
+
 @interface VideoDecoderRenderer : NSObject
 
 @property (atomic, readonly) PlotMetrics decodeMetrics;
@@ -35,6 +37,7 @@
 - (void)getAllStats:(video_stats_t *)stats;
 - (uint64_t)renderedInterpolatedFrameCount;
 - (void)optimizeRefreshRate;
+- (void)pauseForBackground;
 - (void)resetFramePacing;
 
 - (int)submitDecodeBuffer:(unsigned char *)data
@@ -42,6 +45,21 @@
                bufferType:(int)bufferType
                decodeUnit:(PDECODE_UNIT)du
           decodeStartTime:(CFTimeInterval)decodeStartTime;
+
+- (int)submitOwnedDecodeBuffer:(unsigned char *)data
+                        length:(int)length
+                      allocPtr:(void *)allocPtr
+                    bufferType:(int)bufferType
+                    decodeUnit:(PDECODE_UNIT)du
+               decodeStartTime:(CFTimeInterval)decodeStartTime;
+
+- (int)submitOwnedDecodeBuffer:(unsigned char *)data
+                        length:(int)length
+                     freeBlock:(VLDecodeBufferFreeBlock)freeBlock
+                    freeRefCon:(void *)freeRefCon
+                    bufferType:(int)bufferType
+                    decodeUnit:(PDECODE_UNIT)du
+               decodeStartTime:(CFTimeInterval)decodeStartTime;
 
 - (int)submitBorrowedPyroWaveBuffer:(const unsigned char *)data
                               length:(int)length

@@ -33,7 +33,102 @@
 #include <libavutil/mem.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdatomic.h>
+#include <string.h>
+
+static void freeDetachedAllocBlock(void *refCon, void *doomedMemoryBlock, size_t sizeInBytes) {
+    (void)doomedMemoryBlock;
+    (void)sizeInBytes;
+    free(refCon);
+}
+
+static inline void vlInvokeFreeBlock(VLDecodeBufferFreeBlock freeBlock, void *freeRefCon, void *data, int length) {
+    if (freeBlock != NULL) {
+        freeBlock(freeRefCon, data, (size_t)(length > 0 ? length : 0));
+    }
+}
+
+static OSStatus vlCreateOwnedBlockBuffer(unsigned char *data,
+                                         size_t blockLength,
+                                         size_t offsetToData,
+                                         size_t dataLength,
+                                         VLDecodeBufferFreeBlock freeBlock,
+                                         void *freeRefCon,
+                                         CMBlockBufferRef *outBlockBuffer) {
+    if (freeBlock != NULL) {
+        CMBlockBufferCustomBlockSource customBlockSource = {
+            .version = kCMBlockBufferCustomBlockSourceVersion,
+            .AllocateBlock = NULL,
+            .FreeBlock = freeBlock,
+            .refCon = freeRefCon,
+        };
+        return CMBlockBufferCreateWithMemoryBlock(NULL,
+                                                  data,
+                                                  blockLength,
+                                                  NULL,
+                                                  &customBlockSource,
+                                                  offsetToData,
+                                                  dataLength,
+                                                  0,
+                                                  outBlockBuffer);
+    }
+    return CMBlockBufferCreateWithMemoryBlock(NULL,
+                                              data,
+                                              blockLength,
+                                              kCFAllocatorNull,
+                                              NULL,
+                                              offsetToData,
+                                              dataLength,
+                                              0,
+                                              outBlockBuffer);
+}
+
+typedef struct {
+    int startCodeOffset;
+    int payloadOffset;
+    int payloadLength;
+    uint8_t startCodeLen;
+} VLNaluSpan;
+
+// Finds the next 0x00 0x00 0x01 start-code prefix in data[0..length) whose 0x01 byte
+// is at index >= searchPos (requires searchPos >= 2). Uses NEON-accelerated memchr.
+static inline int vlFindNextStartCodeOneByte(const uint8_t *data, int length, int searchPos) {
+    while (searchPos < length) {
+        const uint8_t *hit = (const uint8_t *)memchr(data + searchPos, 0x01, (size_t)(length - searchPos));
+        if (hit == NULL) {
+            return -1;
+        }
+        int oneIdx = (int)(hit - data);
+        if (data[oneIdx - 1] == 0 && data[oneIdx - 2] == 0) {
+            return oneIdx;
+        }
+        searchPos = oneIdx + 3;
+    }
+    return -1;
+}
+
+static inline BOOL vlIsParameterSetNalu(int videoFormat, uint8_t firstPayloadByte) {
+    if (videoFormat & VIDEO_FORMAT_MASK_H264) {
+        uint8_t nalType = firstPayloadByte & 0x1F;
+        return (nalType == 7 || nalType == 8); // SPS, PPS
+    }
+    if (videoFormat & VIDEO_FORMAT_MASK_H265) {
+        uint8_t nalType = (firstPayloadByte >> 1) & 0x3F;
+        return (nalType == 32 || nalType == 33 || nalType == 34); // VPS, SPS, PPS
+    }
+    return NO;
+}
+
+static void invalidateDecompressionSessionAsync(VTDecompressionSessionRef session) {
+    if (session == NULL) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+    });
+}
 
 // Define for extra logging related to frame pacing
 //#define DISPLAYLINK_VERBOSE
@@ -50,17 +145,25 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 - (void)stopFrameInterpolation;
 - (NSInteger)displayLinkFrameRateForInterpolationEnabled:(BOOL)enabled;
 - (void)restartDisplayLinkForInterpolationEnabled:(BOOL)enabled;
+- (void)_recoverAVSBDisplayLayerAndRequestIdr:(BOOL)force;
 // - (void)logColorMetadataForFrameIfNeeded:(Frame *)frame;
 @end
 
 @implementation VideoDecoderRenderer {
-    dispatch_queue_t _sq, _vtq;
+    dispatch_queue_t _vtq;
+    os_unfair_lock _metricsLock;
     StreamView* _view;
     __weak id<ConnectionCallbacks> _callbacks;
     float _streamAspectRatio; // Main-thread layout state; never read by VideoRecv.
     float _decodedAspectRatio; // VideoRecv-owned last announced stream ratio.
 
     AVSampleBufferDisplayLayer* _displayLayer;
+    NSObject *_displayLayerLock;
+    BOOL _displayLayerObserversRegistered;
+    atomic_bool _avsbNeedsRecovery;
+    atomic_bool _avsbAwaitingIdr;
+    atomic_bool _avsbResetDecoderOnNextIdr;
+    CFTimeInterval _avsbLastIdrRequestTime;
     int _videoFormat;
     int _videoWidth;
     int _videoHeight;
@@ -79,6 +182,9 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     CMVideoFormatDescriptionRef _formatDesc; // Owned exclusively by VideoRecv until dealloc.
     CMVideoFormatDescriptionRef _formatDescImageBuffer; // Confined to _vtq until dealloc.
     VTDecompressionSessionRef _decompressionSession;
+    atomic_uint_fast64_t _decompressionSessionGeneration;
+    atomic_bool _decompressionSessionNeedsReset;
+    atomic_bool _decompressionSessionInvalidated;
     FrameInterpolator *_frameInterpolator;
     BOOL _frameInterpolationPaused;
     BOOL _loggedSourceFrameColorMetadata;
@@ -128,20 +234,206 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     [renderer stopFrameInterpolation];
 }
 
+// Must be called while holding @synchronized(_displayLayerLock).
+- (BOOL)_displayLayerNeedsFlushLocked
+{
+    if (_displayLayer == nil) {
+        return NO;
+    }
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        AVSampleBufferVideoRenderer *renderer = _displayLayer.sampleBufferRenderer;
+        return renderer.status == AVQueuedSampleBufferRenderingStatusFailed || renderer.requiresFlushToResumeDecoding;
+    }
+    if (_displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        return YES;
+    }
+    if (@available(iOS 14.0, tvOS 14.0, *)) {
+        if (_displayLayer.requiresFlushToResumeDecoding) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// Must be called while holding @synchronized(_displayLayerLock).
+- (void)_flushDisplayLayerLocked:(BOOL)removeImage
+{
+    if (_displayLayer == nil) {
+        return;
+    }
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        AVSampleBufferVideoRenderer *renderer = _displayLayer.sampleBufferRenderer;
+        if (removeImage) {
+            [renderer flushWithRemovalOfDisplayedImage:YES completionHandler:nil];
+        } else {
+            [renderer flush];
+        }
+        return;
+    }
+    if (removeImage) {
+        [_displayLayer flushAndRemoveImage];
+    } else {
+        [_displayLayer flush];
+    }
+}
+
+// Must be called while holding @synchronized(_displayLayerLock).
+- (void)_enqueueSampleBufferLocked:(CMSampleBufferRef)sampleBuffer
+{
+    if (_displayLayer == nil || sampleBuffer == NULL) {
+        return;
+    }
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        [_displayLayer.sampleBufferRenderer enqueueSampleBuffer:sampleBuffer];
+        return;
+    }
+    [_displayLayer enqueueSampleBuffer:sampleBuffer];
+}
+
+// Must be called while holding @synchronized(_displayLayerLock).
+- (NSError *)_displayLayerErrorLocked
+{
+    if (_displayLayer == nil) {
+        return nil;
+    }
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        return _displayLayer.sampleBufferRenderer.error;
+    }
+    return _displayLayer.error;
+}
+
+- (void)handleDisplayLayerDecodeFailure:(NSNotification *)notification
+{
+    NSError *error = nil;
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        error = notification.userInfo[AVSampleBufferVideoRendererDidFailToDecodeNotificationErrorKey];
+    } else {
+        error = notification.userInfo[AVSampleBufferDisplayLayerFailedToDecodeNotificationErrorKey];
+    }
+    Log(LOG_E, @"AVSB display layer failed to decode: %@", error);
+    atomic_store_explicit(&_avsbNeedsRecovery, true, memory_order_release);
+}
+
+- (void)handleDisplayLayerRequiresFlush:(NSNotification *)notification
+{
+    (void)notification;
+    BOOL needsFlush = NO;
+    @synchronized(_displayLayerLock) {
+        needsFlush = [self _displayLayerNeedsFlushLocked];
+    }
+    if (needsFlush) {
+        Log(LOG_W, @"AVSB display layer requires flush to resume decoding");
+        atomic_store_explicit(&_avsbNeedsRecovery, true, memory_order_release);
+    }
+}
+
+- (void)sceneWillEnterForeground:(NSNotification *)notification API_AVAILABLE(ios(13.0), tvos(13.0))
+{
+    UIWindowScene *viewScene = self->_view.window.windowScene;
+    if (viewScene != nil && notification.object == viewScene) {
+        _appInBackground = NO;
+    }
+}
+
+- (void)sceneDidActivate:(NSNotification *)notification API_AVAILABLE(ios(13.0), tvos(13.0))
+{
+    UIWindowScene *viewScene = self->_view.window.windowScene;
+    if (viewScene != nil && notification.object == viewScene) {
+        _appInBackground = NO;
+        if (_renderingBackend == RENDER_AVSB) {
+            [self _recoverAVSBDisplayLayerAndRequestIdr:NO];
+        }
+    }
+}
+
+- (void)_removeDisplayLayerIfPresent
+{
+    dispatch_block_t removeBlock = ^{
+        @synchronized(self->_displayLayerLock) {
+            if (self->_displayLayer == nil) {
+                return;
+            }
+            if (self->_displayLayerObserversRegistered) {
+                NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+                if (@available(iOS 17.0, tvOS 17.0, *)) {
+                    AVSampleBufferVideoRenderer *videoRenderer = self->_displayLayer.sampleBufferRenderer;
+                    [nc removeObserver:self
+                                  name:AVSampleBufferVideoRendererDidFailToDecodeNotification
+                                object:videoRenderer];
+                    [nc removeObserver:self
+                                  name:AVSampleBufferVideoRendererRequiresFlushToResumeDecodingDidChangeNotification
+                                object:videoRenderer];
+                } else {
+                    [nc removeObserver:self
+                                  name:AVSampleBufferDisplayLayerFailedToDecodeNotification
+                                object:self->_displayLayer];
+                    if (@available(iOS 14.0, tvOS 14.0, *)) {
+                        [nc removeObserver:self
+                                      name:AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChangeNotification
+                                    object:self->_displayLayer];
+                    }
+                }
+                self->_displayLayerObserversRegistered = NO;
+            }
+            [self->_displayLayer removeFromSuperlayer];
+            self->_displayLayer = nil;
+        }
+    };
+    if ([NSThread isMainThread]) {
+        removeBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), removeBlock);
+    }
+}
+
 - (void)updateDisplayLayerLayout
 {
+    if (_renderingBackend != RENDER_AVSB) {
+        return;
+    }
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self updateDisplayLayerLayout]; });
         return;
     }
-    if (_displayLayer == nil) {
-        _displayLayer = [[AVSampleBufferDisplayLayer alloc] init];
-        _displayLayer.backgroundColor = [UIColor blackColor].CGColor;
-        _displayLayer.videoGravity = AVLayerVideoGravityResize;
-        // Only the initial layer waits for its first IDR. Resizing a live stream
-        // must not hide the picture or reset decoder resources.
-        _displayLayer.hidden = YES;
-        [_view.layer addSublayer:_displayLayer];
+    if (_renderingBackend != RENDER_AVSB) {
+        return;
+    }
+    @synchronized(_displayLayerLock) {
+        if (_displayLayer == nil) {
+            _displayLayer = [[AVSampleBufferDisplayLayer alloc] init];
+            _displayLayer.backgroundColor = [UIColor blackColor].CGColor;
+            _displayLayer.videoGravity = AVLayerVideoGravityResize;
+            // Only the initial layer waits for its first IDR. Resizing a live stream
+            // must not hide the picture or reset decoder resources.
+            _displayLayer.hidden = YES;
+            [_view.layer addSublayer:_displayLayer];
+        }
+        if (_displayLayer != nil && !_displayLayerObserversRegistered) {
+            _displayLayerObserversRegistered = YES;
+            NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+            if (@available(iOS 17.0, tvOS 17.0, *)) {
+                AVSampleBufferVideoRenderer *videoRenderer = _displayLayer.sampleBufferRenderer;
+                [nc addObserver:self
+                       selector:@selector(handleDisplayLayerDecodeFailure:)
+                           name:AVSampleBufferVideoRendererDidFailToDecodeNotification
+                         object:videoRenderer];
+                [nc addObserver:self
+                       selector:@selector(handleDisplayLayerRequiresFlush:)
+                           name:AVSampleBufferVideoRendererRequiresFlushToResumeDecodingDidChangeNotification
+                         object:videoRenderer];
+            } else {
+                [nc addObserver:self
+                       selector:@selector(handleDisplayLayerDecodeFailure:)
+                           name:AVSampleBufferDisplayLayerFailedToDecodeNotification
+                         object:_displayLayer];
+                if (@available(iOS 14.0, tvOS 14.0, *)) {
+                    [nc addObserver:self
+                           selector:@selector(handleDisplayLayerRequiresFlush:)
+                               name:AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChangeNotification
+                             object:_displayLayer];
+                }
+            }
+        }
     }
 
     float aspectRatioToUse = _streamAspectRatio;
@@ -173,8 +465,13 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     appDidEnterBackgroundWithoutPip = false;
     PublicUtils.appDidEnterBackground = false;
     
-    _sq = dispatch_queue_create("com.moonlight.VideoDecoderRenderer",
-                                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    _metricsLock = OS_UNFAIR_LOCK_INIT;
+    _displayLayerLock = [[NSObject alloc] init];
+    _displayLayerObserversRegistered = NO;
+    atomic_init(&_avsbNeedsRecovery, false);
+    atomic_init(&_avsbAwaitingIdr, false);
+    atomic_init(&_avsbResetDecoderOnNextIdr, false);
+    _avsbLastIdrRequestTime = 0.0;
 
     // Video decoder needs to run at the highest priority since DisplayLink waits on it
     _vtq = dispatch_queue_create("com.moonlight.VideoDecoderRenderer.VTDecoder",
@@ -186,10 +483,15 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     _decodedAspectRatio = aspectRatio;
     _maxRefreshRate = [[PublicUtils screenForView:view] maximumFramesPerSecond];
     _parameterSetBuffers = [[NSMutableArray alloc] init];
+    atomic_init(&_decompressionSessionGeneration, 0);
+    atomic_init(&_decompressionSessionNeedsReset, false);
+    atomic_init(&_decompressionSessionInvalidated, false);
     atomic_init(&_renderedInterpolatedFrameCount, 0);
 
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* tempSettings = [dataMan getSettings];
+    BOOL forceMetal = (tempSettings.preferredCodec == TemporarySettingsCodecPreferencePyrowave && [PyroWaveDecoder isSupported]);
+    _renderingBackend = ([tempSettings.renderingBackend integerValue] == RENDER_AVSB && !forceMetal) ? RENDER_AVSB : RENDER_METAL;
 
     _framePacingMode = tempSettings.framePacingMode.integerValue;
     _asyncFrameDequeue = tempSettings.asyncFrameDequeue;
@@ -202,7 +504,9 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     [_frameQueue startForOwner:self];
     [_frameQueue setHighWaterMark:MAX(1, _queueSize)];
 
-    [self updateDisplayLayerLayout];
+    if (_renderingBackend == RENDER_AVSB) {
+        [self updateDisplayLayerLayout];
+    }
     // NSTimeInterval interval = 1.0/tempSettings.framerate.intValue;
 
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -225,6 +529,16 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                                              selector:@selector(appWillEnterForeground)
                                                  name:UIApplicationWillEnterForegroundNotification
                                                object:nil];
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(sceneWillEnterForeground:)
+                                                     name:UISceneWillEnterForegroundNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(sceneDidActivate:)
+                                                     name:UISceneDidActivateNotification
+                                                   object:nil];
+    }
 
     return self;
 }
@@ -262,14 +576,21 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     }
 }
 
+- (VTDecompressionSessionRef)_detachDecompressionSessionLocked {
+    atomic_store_explicit(&_decompressionSessionNeedsReset, false, memory_order_release);
+    atomic_store_explicit(&_decompressionSessionInvalidated, false, memory_order_release);
+    atomic_fetch_add_explicit(&_decompressionSessionGeneration, 1, memory_order_acq_rel);
+    VTDecompressionSessionRef oldSession = self->_decompressionSession;
+    self->_decompressionSession = NULL;
+    return oldSession;
+}
+
 - (void)invalidateDecompressionSession {
+    VTDecompressionSessionRef oldSession = NULL;
     @synchronized(self) {
-        if (self->_decompressionSession != NULL) {
-            VTDecompressionSessionInvalidate(self->_decompressionSession);
-            CFRelease(self->_decompressionSession);
-            self->_decompressionSession = nil;
-        }
+        oldSession = [self _detachDecompressionSessionLocked];
     }
+    invalidateDecompressionSessionAsync(oldSession);
 }
 
 - (void)startOrRestartFrameInterpolation {
@@ -353,6 +674,12 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     self->_firstFrameShown = NO;
     self->_proresFormatMetadataVersion = UINT32_MAX;
     self->_lastHostFramePts = 0.0;
+    atomic_store_explicit(&_avsbNeedsRecovery, false, memory_order_release);
+    atomic_store_explicit(&_avsbAwaitingIdr, false, memory_order_release);
+    atomic_store_explicit(&_avsbResetDecoderOnNextIdr, false, memory_order_release);
+    @synchronized(_displayLayerLock) {
+        _avsbLastIdrRequestTime = 0.0;
+    }
 
     // reset plot data in case we've already used it for a previous renderer
     [[ImGuiPlots sharedInstance] clearData];
@@ -369,6 +696,8 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
     if ([settings.renderingBackend integerValue] == RENDER_AVSB && !forceMetal) {
         _renderingBackend = RENDER_AVSB;
+        [self updateDisplayLayerLayout];
+        [_frameQueue setLatestFrameOnly:NO];
         
         if (kEnableFrameInterpolation) {
             _frameInterpolator = [[FrameInterpolator alloc]
@@ -407,6 +736,14 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
     } else {
         _renderingBackend = RENDER_METAL;
+        [self _removeDisplayLayerIfPresent];
+        if (_framePacingMode == FramePacingModeOff) {
+            [_frameQueue setLatestFrameOnly:YES];
+            [_frameQueue setHighWaterMark:1];
+        } else {
+            [_frameQueue setLatestFrameOnly:NO];
+            [_frameQueue setHighWaterMark:MAX(1, _queueSize)];
+        }
         // RENDER_METAL begins in StreamFrameViewController.
     }
 
@@ -442,20 +779,36 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 - (OSStatus)setupDecompressionSessionWithAttributes:(NSDictionary *)destinationPixelBufferAttributes
                                 formatDescription:(CMVideoFormatDescriptionRef)formatDescription {
     // This method is called from within synchronized block, so no additional sync needed here
-    if (_decompressionSession != NULL) {
-        VTDecompressionSessionInvalidate(_decompressionSession);
-        CFRelease(_decompressionSession);
-        _decompressionSession = nil;
+    VTDecompressionSessionRef oldSession = [self _detachDecompressionSessionLocked];
+    invalidateDecompressionSessionAsync(oldSession);
+
+    NSDictionary *videoDecoderSpecification = nil;
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        videoDecoderSpecification = @{
+            (id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @YES
+        };
     }
+#endif
 
     OSStatus status = VTDecompressionSessionCreate(kCFAllocatorDefault,
                                                    formatDescription,
-                                                   nil,
+                                                   (__bridge CFDictionaryRef)videoDecoderSpecification,
                                                    (__bridge CFDictionaryRef)destinationPixelBufferAttributes,
                                                    nil,
                                                    &_decompressionSession);
     if (status != noErr) {
         Log(LOG_E, @"Failed to create VTDecompressionSession, status %d", status);
+        return status;
+    }
+
+    if (_decompressionSession != NULL) {
+        VTSessionSetProperty(_decompressionSession, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+#if !TARGET_OS_SIMULATOR
+        if (@available(iOS 17.0, tvOS 17.0, *)) {
+            VTSessionSetProperty(_decompressionSession, kVTDecompressionPropertyKey_GeneratePerFrameHDRDisplayMetadata, kCFBooleanTrue);
+        }
+#endif
     }
     return status;
 }
@@ -512,11 +865,6 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     }
 #endif
 
-    if (@available(iOS 17.0, tvOS 17.0, *)) {
-        destinationPixelBufferAttributes[(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] = @YES;
-        destinationPixelBufferAttributes[(id)kVTDecompressionPropertyKey_GeneratePerFrameHDRDisplayMetadata] = @YES;
-    }
-
 #if !TARGET_OS_SIMULATOR
     if (!interpolationRequested) {
         [self setupDecompressionSessionWithAttributes:destinationPixelBufferAttributes formatDescription:formatDescription];
@@ -531,10 +879,6 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         destinationPixelBufferAttributes = [@{
             (id)kCVPixelBufferPixelFormatTypeKey : nativePixelFormat
         } mutableCopy];
-        if (@available(iOS 17.0, tvOS 17.0, *)) {
-            destinationPixelBufferAttributes[(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder] = @YES;
-            destinationPixelBufferAttributes[(id)kVTDecompressionPropertyKey_GeneratePerFrameHDRDisplayMetadata] = @YES;
-        }
         [self setupDecompressionSessionWithAttributes:destinationPixelBufferAttributes formatDescription:formatDescription];
 
         [self restartDisplayLinkForInterpolationEnabled:NO];
@@ -545,20 +889,88 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     return;
 }
 
-- (void) checkDisplayLayer {
-    // Check for issues with the SampleBuffer, this should be much less likely since
-    // AVSB is not actually decoding the frames anymore
-    if (self->_displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
-        // Log(LOG_E, @"Display layer rendering failed: %@", _displayLayer.error);
-
-        // Recover the display layer on the main thread without touching the
-        // compressed format or the active decompression session.
-        [self->_displayLayer flushAndRemoveImage];
-        [self updateDisplayLayerLayout];
-
-        // Request an IDR frame to initialize the new decoder
-        LiRequestIdrFrame();
+- (void)_recoverAVSBDisplayLayerAndRequestIdr:(BOOL)force {
+    if (_renderingBackend != RENDER_AVSB || appDidEnterBackgroundWithoutPip || _appInBackground) {
+        return;
     }
+
+    BOOL isProRes = (_videoFormat & VIDEO_FORMAT_MASK_PRORES) != 0;
+    BOOL directSubmitMode = (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff);
+    BOOL shouldRequestIdr = NO;
+    BOOL didFlush = NO;
+    BOOL isRetry = NO;
+    CFTimeInterval retryElapsed = 0.0;
+
+    @synchronized(_displayLayerLock) {
+        BOOL needsFlush = [self _displayLayerNeedsFlushLocked];
+        BOOL flaggedRecovery = atomic_exchange_explicit(&_avsbNeedsRecovery, false, memory_order_acq_rel);
+        CFTimeInterval now = CACurrentMediaTime();
+
+        BOOL suppressDuplicateForce = force &&
+                                      !needsFlush &&
+                                      !flaggedRecovery &&
+                                      directSubmitMode &&
+                                      !isProRes &&
+                                      atomic_load_explicit(&_avsbAwaitingIdr, memory_order_acquire) &&
+                                      (now - _avsbLastIdrRequestTime) < 0.2;
+
+        if (!suppressDuplicateForce && (force || needsFlush || flaggedRecovery)) {
+            [self _flushDisplayLayerLocked:NO];
+            didFlush = YES;
+            if (directSubmitMode && !isProRes) {
+                atomic_store_explicit(&_avsbAwaitingIdr, true, memory_order_release);
+                atomic_store_explicit(&_avsbResetDecoderOnNextIdr, true, memory_order_release);
+            }
+            _avsbLastIdrRequestTime = now;
+            shouldRequestIdr = YES;
+        } else if (directSubmitMode &&
+                   !isProRes &&
+                   atomic_load_explicit(&_avsbAwaitingIdr, memory_order_acquire) &&
+                   (now - _avsbLastIdrRequestTime) >= 0.5) {
+            retryElapsed = now - _avsbLastIdrRequestTime;
+            _avsbLastIdrRequestTime = now;
+            shouldRequestIdr = YES;
+            isRetry = YES;
+        }
+    }
+
+    if (!shouldRequestIdr) {
+        return;
+    }
+
+    if (isRetry) {
+        Log(LOG_W, @"Still awaiting AVSB recovery IDR after %.2fs; requesting another IDR", retryElapsed);
+    } else if (didFlush) {
+        Log(LOG_I, @"Recovered AVSB display layer (force=%d); requesting IDR frame", force ? 1 : 0);
+    }
+
+    if (!directSubmitMode) {
+        [_frameQueue clear];
+        [self invalidateDecompressionSession];
+        if (!isProRes) {
+            atomic_store_explicit(&_decompressionSessionNeedsReset, true, memory_order_release);
+        }
+    }
+
+    [self updateDisplayLayerLayout];
+    if (_firstFrameShown) {
+        dispatch_block_t ensureVisible = ^{
+            if (self->_displayLayer.hidden) {
+                self->_displayLayer.hidden = NO;
+            }
+        };
+        if ([NSThread isMainThread]) {
+            ensureVisible();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ensureVisible);
+        }
+    }
+
+    LiRequestIdrFrame();
+}
+
+- (void) checkDisplayLayer {
+    [self _recoverAVSBDisplayLayerAndRequestIdr:NO];
 }
 
 int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
@@ -658,7 +1070,12 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 {
     VIDEO_FRAME_HANDLE handle;
     PDECODE_UNIT du;
-    
+
+    if (appDidEnterBackgroundWithoutPip) {
+        return;
+    }
+    [self checkDisplayLayer];
+
     while (LiPollNextVideoFrame(&handle, &du)) {
         LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
         
@@ -689,7 +1106,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     
     CMSampleBufferSetOutputPresentationTimeStamp(frame.sampleBuffer, targetTime);
 
-    if (_enableTimebase && [self->_displayLayer controlTimebase] == NULL) {
+    if (_enableTimebase && self->_displayLayer != nil && [self->_displayLayer controlTimebase] == NULL) {
         // On first frame, set timebase to the initial presentation time.
         // This will let us present frames using the local clock (vsync pacing) or
         // the pts timestamps from the host.
@@ -708,13 +1125,17 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         Log(LOG_I, @"Setting timebase for stream to %d / %d", pts.value, pts.timescale);
     }
 
-    if(appDidEnterBackgroundWithoutPip) {
-        [self->_displayLayer flush];
-    }
-    else {
-        [self->_displayLayer enqueueSampleBuffer:frame.sampleBuffer];
-        if (kEnableFrameInterpolation && frame.isInterpolated) {
-            atomic_fetch_add_explicit(&_renderedInterpolatedFrameCount, 1, memory_order_relaxed);
+    @synchronized(self->_displayLayerLock) {
+        if (appDidEnterBackgroundWithoutPip) {
+            atomic_store_explicit(&self->_avsbNeedsRecovery, true, memory_order_release);
+        } else {
+            if ([self _displayLayerNeedsFlushLocked]) {
+                [self _flushDisplayLayerLocked:NO];
+            }
+            [self _enqueueSampleBufferLocked:frame.sampleBuffer];
+            if (kEnableFrameInterpolation && frame.isInterpolated) {
+                atomic_fetch_add_explicit(&_renderedInterpolatedFrameCount, 1, memory_order_relaxed);
+            }
         }
     }
 
@@ -825,6 +1246,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_pyrowaveDecoder invalidate];
     _pyrowaveDecoder = nil;
+    if (_decompressionSession != NULL) {
+        VTDecompressionSessionInvalidate(_decompressionSession);
+        CFRelease(_decompressionSession);
+        _decompressionSession = NULL;
+    }
     if (_formatDesc != NULL) {
         CFRelease(_formatDesc);
     }
@@ -841,6 +1267,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] removeObserver:self];
         [self->_frameQueue stopForOwner:self];
         [self->_pyrowaveDecoder invalidate];
         self->_pyrowaveDecoder = nil;
@@ -848,23 +1275,19 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         if (self->_renderingBackend == RENDER_AVSB) {
             [self->_displayLink invalidate];
         }
-        @synchronized(self) {
-            if (self->_decompressionSession != NULL) {
-                VTDecompressionSessionInvalidate(self->_decompressionSession);
-                CFRelease(self->_decompressionSession);
-                self->_decompressionSession = nil;
-            }
-        }
+        [self invalidateDecompressionSession];
         if (self->_frameInterpolator != nil) {
             [self->_frameInterpolator reset];
         }
     });
 }
 
-#define NALU_START_PREFIX_SIZE 3
 #define NAL_LENGTH_PREFIX_SIZE 4
 
-- (void)updateAnnexBBufferForRange:(CMBlockBufferRef)frameBuffer dataBlock:(CMBlockBufferRef)dataBuffer offset:(int)offset length:(int)nalLength
+- (OSStatus)appendNaluToFrameBuffer:(CMBlockBufferRef)frameBuffer
+                          dataBlock:(CMBlockBufferRef)dataBuffer
+                      payloadOffset:(int)payloadOffset
+                      payloadLength:(int)payloadLength
 {
     OSStatus status;
     size_t oldOffset = CMBlockBufferGetDataLength(frameBuffer);
@@ -876,26 +1299,28 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                                             NAL_LENGTH_PREFIX_SIZE, 0);
     if (status != noErr) {
         Log(LOG_E, @"CMBlockBufferAppendMemoryBlock failed: %d", (int)status);
-        return;
+        return status;
     }
 
-    // Write the length prefix to the new buffer
-    const int dataLength = nalLength - NALU_START_PREFIX_SIZE;
+    // Write the big-endian length prefix to the new buffer
+    const uint32_t dataLength = (uint32_t)payloadLength;
     const uint8_t lengthBytes[] = {(uint8_t)(dataLength >> 24), (uint8_t)(dataLength >> 16),
                                    (uint8_t)(dataLength >> 8), (uint8_t)dataLength};
     status = CMBlockBufferReplaceDataBytes(lengthBytes, frameBuffer,
                                            oldOffset, NAL_LENGTH_PREFIX_SIZE);
     if (status != noErr) {
         Log(LOG_E, @"CMBlockBufferReplaceDataBytes failed: %d", (int)status);
-        return;
+        return status;
     }
 
-    // Attach the data buffer to the frame buffer by reference
-    status = CMBlockBufferAppendBufferReference(frameBuffer, dataBuffer, offset + NALU_START_PREFIX_SIZE, dataLength, 0);
+    // Attach the data buffer slice to the frame buffer by reference
+    status = CMBlockBufferAppendBufferReference(frameBuffer, dataBuffer, (size_t)payloadOffset, (size_t)payloadLength, 0);
     if (status != noErr) {
         Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
-        return;
+        return status;
     }
+
+    return noErr;
 }
 
 - (NSData*)getAv1CodecConfigurationBox:(NSData*)frameData  {
@@ -1172,6 +1597,64 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 #pragma mark VideoRecv thread - Decoder
 
+- (void)_notifyFirstFrameShownIfNeeded {
+    BOOL shouldNotify = NO;
+    os_unfair_lock_lock(&_metricsLock);
+    if (!_firstFrameShown) {
+        _firstFrameShown = YES;
+        shouldNotify = YES;
+    }
+    os_unfair_lock_unlock(&_metricsLock);
+    if (!shouldNotify) {
+        return;
+    }
+
+    dispatch_block_t showBlock = ^{
+        [self->_callbacks videoContentShown];
+    };
+    if ([NSThread isMainThread]) {
+        showBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), showBlock);
+    }
+}
+
+- (void)_enqueueDecodedFrame:(Frame *)frame recordDecodeTime:(BOOL)recordDecodeTime decodeStartTime:(CFTimeInterval)decodeStartTime {
+    if (frame == nil) {
+        return;
+    }
+
+    [self _notifyFirstFrameShownIfNeeded];
+
+    int framesDropped = [self->_frameQueue enqueue:frame withSlackSize:3];
+
+    if (!self->_appInBackground) {
+        PlotMetrics frameQueueMetrics = {};
+        [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_QUEUED_FRAMES value:[self->_frameQueue count] plotMetrics:&frameQueueMetrics];
+        [self safeCopyMetricsTo:&self->_frameQueueMetrics from:&frameQueueMetrics];
+
+        [[ImGuiPlots sharedInstance] observeFloat:PLOT_DROPPED value:framesDropped];
+
+        CFTimeInterval framePts = frame.pts;
+        CFTimeInterval prevHostPts = 0.0;
+        os_unfair_lock_lock(&_metricsLock);
+        prevHostPts = self->_lastHostFramePts;
+        if (framePts > prevHostPts) {
+            self->_lastHostFramePts = framePts;
+        }
+        os_unfair_lock_unlock(&_metricsLock);
+        if (prevHostPts > 0.0 && framePts > prevHostPts) {
+            [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(framePts - prevHostPts) * 1000.0];
+        }
+
+        if (recordDecodeTime) {
+            PlotMetrics decodeMetrics = {};
+            [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_DECODE value:(CACurrentMediaTime() - decodeStartTime) * 1000.0 plotMetrics:&decodeMetrics];
+            [self safeCopyMetricsTo:&self->_decodeMetrics from:&decodeMetrics];
+        }
+    }
+}
+
 - (int)submitPyroWaveBuffer:(const unsigned char *)data
                       length:(int)length
                   decodeUnit:(PDECODE_UNIT)du
@@ -1226,31 +1709,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     frame.metalReadyEvent = readyEvent;
     frame.metalReadyValue = readyValue;
 
-    if (!self->_firstFrameShown) {
-        self->_firstFrameShown = YES;
-        dispatch_block_t showBlock = ^{
-            [self->_callbacks videoContentShown];
-        };
-        if ([NSThread isMainThread]) {
-            showBlock();
-        } else {
-            dispatch_async(dispatch_get_main_queue(), showBlock);
-        }
-    }
-
-    int framesDropped = [self->_frameQueue enqueue:frame withSlackSize:3];
-    if (!self->_appInBackground) {
-        static PlotMetrics frameQueueMetrics = {};
-        [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_QUEUED_FRAMES value:[self->_frameQueue count] plotMetrics:&frameQueueMetrics];
-        [self safeCopyMetricsTo:&self->_frameQueueMetrics from:&frameQueueMetrics];
-
-        [[ImGuiPlots sharedInstance] observeFloat:PLOT_DROPPED value:framesDropped];
-
-        if (self->_lastHostFramePts > 0.0 && frame.pts > self->_lastHostFramePts) {
-            [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - self->_lastHostFramePts) * 1000.0];
-        }
-        self->_lastHostFramePts = frame.pts;
-    }
+    [self _enqueueDecodedFrame:frame recordDecodeTime:NO decodeStartTime:decodeStartTime];
     return DR_OK;
 }
 
@@ -1275,6 +1734,44 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                decodeUnit:(PDECODE_UNIT)du
           decodeStartTime:(CFTimeInterval)decodeStartTime
 {
+    void *allocPtr = (bufferType == BUFFER_TYPE_PICDATA) ? data : NULL;
+    return [self submitOwnedDecodeBuffer:data
+                                  length:length
+                                allocPtr:allocPtr
+                              bufferType:bufferType
+                              decodeUnit:du
+                         decodeStartTime:decodeStartTime];
+}
+
+// This function must free allocPtr when non-NULL and bufferType == BUFFER_TYPE_PICDATA
+- (int)submitOwnedDecodeBuffer:(unsigned char *)data
+                        length:(int)length
+                      allocPtr:(void *)allocPtr
+                    bufferType:(int)bufferType
+                    decodeUnit:(PDECODE_UNIT)du
+               decodeStartTime:(CFTimeInterval)decodeStartTime
+{
+    VLDecodeBufferFreeBlock freeBlock = (allocPtr != NULL && bufferType == BUFFER_TYPE_PICDATA) ? freeDetachedAllocBlock : NULL;
+    void *freeRefCon = (freeBlock != NULL) ? allocPtr : NULL;
+    return [self submitOwnedDecodeBuffer:data
+                                  length:length
+                               freeBlock:freeBlock
+                              freeRefCon:freeRefCon
+                              bufferType:bufferType
+                              decodeUnit:du
+                         decodeStartTime:decodeStartTime];
+}
+
+// This function must invoke freeBlock (when non-NULL and bufferType == BUFFER_TYPE_PICDATA)
+// either synchronously on early exit or via CMBlockBufferCustomBlockSource.FreeBlock.
+- (int)submitOwnedDecodeBuffer:(unsigned char *)data
+                        length:(int)length
+                     freeBlock:(VLDecodeBufferFreeBlock)freeBlock
+                    freeRefCon:(void *)freeRefCon
+                    bufferType:(int)bufferType
+                    decodeUnit:(PDECODE_UNIT)du
+               decodeStartTime:(CFTimeInterval)decodeStartTime
+{
     if (_videoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
         if (bufferType != BUFFER_TYPE_PICDATA) {
             // Non-PICDATA buffers are not owned by us.
@@ -1285,7 +1782,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                                       length:length
                                   decodeUnit:du
                              decodeStartTime:decodeStartTime];
-        free(data);
+        vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
         return ret;
     }
 
@@ -1298,8 +1795,12 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         if (bufferType != BUFFER_TYPE_PICDATA) {
             if (bufferType == BUFFER_TYPE_VPS || bufferType == BUFFER_TYPE_SPS || bufferType == BUFFER_TYPE_PPS) {
                 // Add new parameter set into the parameter set array
-                int startLen = data[2] == 0x01 ? 3 : 4;
-                [_parameterSetBuffers addObject:[NSData dataWithBytes:&data[startLen] length:length - startLen]];
+                if (length > 3) {
+                    int startLen = data[2] == 0x01 ? 3 : 4;
+                    if (length > startLen) {
+                        [_parameterSetBuffers addObject:[NSData dataWithBytes:&data[startLen] length:length - startLen]];
+                    }
+                }
             }
 
             // Data is NOT to be freed here. It's a direct usage of the caller's buffer.
@@ -1439,59 +1940,208 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     if (_formatDesc == NULL) {
         // Can't decode if we haven't gotten our parameter sets yet
-        free(data);
+        vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
+        return DR_NEED_IDR;
+    }
+
+    if (data == NULL || length <= 0) {
+        vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
         return DR_NEED_IDR;
     }
 
     // Now we're decoding actual frame data here
-    CMBlockBufferRef frameBlockBuffer;
-    CMBlockBufferRef dataBlockBuffer;
+    CMBlockBufferRef frameBlockBuffer = NULL;
 
-    status = CMBlockBufferCreateWithMemoryBlock(NULL, data, length, kCFAllocatorDefault, NULL, 0, length, 0, &dataBlockBuffer);
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferCreateWithMemoryBlock failed: %d", (int)status);
-        free(data);
-        return DR_NEED_IDR;
-    }
-
-    // From now on, CMBlockBuffer owns the data pointer and will free it when it's dereferenced
-
-    status = CMBlockBufferCreateEmpty(NULL, 0, 0, &frameBlockBuffer);
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferCreateEmpty failed: %d", (int)status);
-        CFRelease(dataBlockBuffer);
-        return DR_NEED_IDR;
-    }
-
-    // H.264 and HEVC formats require NAL prefix fixups from Annex B to length-delimited
+    // H.264 and HEVC formats require NAL prefix fixups from Annex B to length-delimited (AVCC/HVCC)
     if (_videoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)) {
-        int lastOffset = -1;
-        for (int i = 0; i < length - NALU_START_PREFIX_SIZE; i++) {
-            // Search for a NALU
-            if (data[i] == 0 && data[i+1] == 0 && data[i+2] == 1) {
-                // It's the start of a new NALU
-                if (lastOffset != -1) {
-                    // We've seen a start before this so enqueue that NALU
-                    [self updateAnnexBBufferForRange:frameBlockBuffer dataBlock:dataBlockBuffer offset:lastOffset length:i - lastOffset];
-                }
+        VLNaluSpan stackNalus[64];
+        VLNaluSpan *nalus = stackNalus;
+        int naluCapacity = (int)(sizeof(stackNalus) / sizeof(stackNalus[0]));
+        int naluCount = 0;
+        BOOL oom = NO;
 
-                lastOffset = i;
+        int searchPos = 2;
+        int prevPayloadOffset = 0;
+        while (searchPos < length) {
+            int oneIdx = vlFindNextStartCodeOneByte(data, length, searchPos);
+            if (oneIdx < 0) {
+                break;
+            }
+            int pos3 = oneIdx - 2;
+            int scLen = 3;
+            int scStart = pos3;
+            if (pos3 > prevPayloadOffset && data[pos3 - 1] == 0) {
+                scStart = pos3 - 1;
+                scLen = 4;
+            }
+            if (naluCount > 0) {
+                nalus[naluCount - 1].payloadLength = scStart - nalus[naluCount - 1].payloadOffset;
+            }
+            if (naluCount == naluCapacity) {
+                int newCap = naluCapacity * 2;
+                VLNaluSpan *grown = (nalus == stackNalus)
+                    ? (VLNaluSpan *)malloc((size_t)newCap * sizeof(VLNaluSpan))
+                    : (VLNaluSpan *)realloc(nalus, (size_t)newCap * sizeof(VLNaluSpan));
+                if (grown == NULL) {
+                    oom = YES;
+                    break;
+                }
+                if (nalus == stackNalus) {
+                    memcpy(grown, stackNalus, (size_t)naluCount * sizeof(VLNaluSpan));
+                }
+                nalus = grown;
+                naluCapacity = newCap;
+            }
+            int payloadOffset = oneIdx + 1;
+            nalus[naluCount].startCodeOffset = scStart;
+            nalus[naluCount].payloadOffset = payloadOffset;
+            nalus[naluCount].payloadLength = 0;
+            nalus[naluCount].startCodeLen = (uint8_t)scLen;
+            naluCount++;
+            prevPayloadOffset = payloadOffset;
+            searchPos = oneIdx + 3;
+        }
+        if (!oom && naluCount > 0) {
+            nalus[naluCount - 1].payloadLength = length - nalus[naluCount - 1].payloadOffset;
+        }
+
+        if (oom) {
+            if (nalus != stackNalus) {
+                free(nalus);
+            }
+            vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
+            return DR_NEED_IDR;
+        }
+
+        BOOL canConvertInPlace = (naluCount > 0 && freeBlock != NULL);
+        int nonEmptyCount = 0;
+        for (int k = 0; k < naluCount; k++) {
+            if (nalus[k].payloadLength <= 0) {
+                canConvertInPlace = NO;
+                continue;
+            }
+            nonEmptyCount++;
+            if (nalus[k].startCodeLen != NAL_LENGTH_PREFIX_SIZE) {
+                canConvertInPlace = NO;
+            } else if (vlIsParameterSetNalu(_videoFormat, data[nalus[k].payloadOffset])) {
+                canConvertInPlace = NO;
+            } else if (k > 0 && nalus[k].startCodeOffset != nalus[k - 1].payloadOffset + nalus[k - 1].payloadLength) {
+                canConvertInPlace = NO;
             }
         }
 
-        if (lastOffset != -1) {
-            // Enqueue the remaining data
-            [self updateAnnexBBufferForRange:frameBlockBuffer dataBlock:dataBlockBuffer offset:lastOffset length:length - lastOffset];
+        if (nonEmptyCount == 0) {
+            if (nalus != stackNalus) {
+                free(nalus);
+            }
+            vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
+            return DR_NEED_IDR;
+        }
+
+        if (canConvertInPlace) {
+            // Fast path: all NALUs are contiguous non-parameter-set slices with 4-byte 00 00 00 01
+            // start codes. Overwrite each start code in-place with its big-endian 4-byte length prefix
+            // and submit a single contiguous CMBlockBuffer (avoiding per-NALU sub-blocks and VT/XPC flatten copy).
+            for (int k = 0; k < naluCount; k++) {
+                uint32_t payloadLen = (uint32_t)nalus[k].payloadLength;
+                uint8_t *dst = data + nalus[k].startCodeOffset;
+                dst[0] = (uint8_t)(payloadLen >> 24);
+                dst[1] = (uint8_t)(payloadLen >> 16);
+                dst[2] = (uint8_t)(payloadLen >> 8);
+                dst[3] = (uint8_t)payloadLen;
+            }
+
+            int contiguousStart = nalus[0].startCodeOffset;
+            int contiguousLength = (nalus[naluCount - 1].payloadOffset + nalus[naluCount - 1].payloadLength) - contiguousStart;
+            if (nalus != stackNalus) {
+                free(nalus);
+            }
+
+            status = vlCreateOwnedBlockBuffer(data,
+                                              (size_t)length,
+                                              (size_t)contiguousStart,
+                                              (size_t)contiguousLength,
+                                              freeBlock,
+                                              freeRefCon,
+                                              &frameBlockBuffer);
+            if (status != noErr) {
+                Log(LOG_E, @"CMBlockBufferCreateWithMemoryBlock failed: %d", (int)status);
+                vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
+                return DR_NEED_IDR;
+            }
+        } else {
+            // Fallback multi-chunk path for 3-byte start codes, non-contiguous padding, or mid-buffer parameter sets.
+            CMBlockBufferRef dataBlockBuffer = NULL;
+            status = vlCreateOwnedBlockBuffer(data,
+                                              (size_t)length,
+                                              0,
+                                              (size_t)length,
+                                              freeBlock,
+                                              freeRefCon,
+                                              &dataBlockBuffer);
+            if (status != noErr) {
+                Log(LOG_E, @"CMBlockBufferCreateWithMemoryBlock failed: %d", (int)status);
+                if (nalus != stackNalus) {
+                    free(nalus);
+                }
+                vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
+                return DR_NEED_IDR;
+            }
+
+            // From now on, dataBlockBuffer owns the data pointer and will release it when dereferenced
+            status = CMBlockBufferCreateEmpty(NULL, (uint32_t)(nonEmptyCount * 2), 0, &frameBlockBuffer);
+            if (status != noErr) {
+                Log(LOG_E, @"CMBlockBufferCreateEmpty failed: %d", (int)status);
+                CFRelease(dataBlockBuffer);
+                if (nalus != stackNalus) {
+                    free(nalus);
+                }
+                return DR_NEED_IDR;
+            }
+
+            for (int k = 0; k < naluCount; k++) {
+                if (nalus[k].payloadLength <= 0) {
+                    continue;
+                }
+                status = [self appendNaluToFrameBuffer:frameBlockBuffer
+                                             dataBlock:dataBlockBuffer
+                                         payloadOffset:nalus[k].payloadOffset
+                                         payloadLength:nalus[k].payloadLength];
+                if (status != noErr) {
+                    CFRelease(frameBlockBuffer);
+                    CFRelease(dataBlockBuffer);
+                    if (nalus != stackNalus) {
+                        free(nalus);
+                    }
+                    return DR_NEED_IDR;
+                }
+            }
+
+            // frameBlockBuffer retains references to dataBlockBuffer internally
+            CFRelease(dataBlockBuffer);
+            if (nalus != stackNalus) {
+                free(nalus);
+            }
         }
     }
     else {
-        // For formats that require no length-changing fixups, just append a reference to the raw data block
-        status = CMBlockBufferAppendBufferReference(frameBlockBuffer, dataBlockBuffer, 0, length, 0);
+        // For formats that require no length-changing fixups (AV1, ProRes, etc.),
+        // wrap the buffer directly as a single contiguous CMBlockBuffer.
+        status = vlCreateOwnedBlockBuffer(data,
+                                          (size_t)length,
+                                          0,
+                                          (size_t)length,
+                                          freeBlock,
+                                          freeRefCon,
+                                          &frameBlockBuffer);
         if (status != noErr) {
-            Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
+            Log(LOG_E, @"CMBlockBufferCreateWithMemoryBlock failed: %d", (int)status);
+            vlInvokeFreeBlock(freeBlock, freeRefCon, data, length);
             return DR_NEED_IDR;
         }
     }
+
+    // From now on, frameBlockBuffer owns the backing buffer lifetime
 
     CMSampleBufferRef sampleBuffer;
     CMTime presentationTimeStamp;
@@ -1518,25 +2168,97 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                                        &sampleBuffer);
     if (status != noErr) {
         Log(LOG_E, @"CMSampleBufferCreate failed: %d", (int)status);
-        CFRelease(dataBlockBuffer);
         CFRelease(frameBlockBuffer);
         return DR_NEED_IDR;
     }
 
     if (self->_renderingBackend == RENDER_AVSB && (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff)) {
-        if (_framePacingMode == FramePacingModeOff) {
-            CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
-            if (attachments && CFArrayGetCount(attachments) > 0) {
-                CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-                CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+        BOOL didEnqueue = NO;
+        BOOL needIdr = NO;
+        NSError *layerError = nil;
+
+        @synchronized(self->_displayLayerLock) {
+            if (appDidEnterBackgroundWithoutPip) {
+                atomic_store_explicit(&self->_avsbNeedsRecovery, true, memory_order_release);
+                if (!isProRes) {
+                    atomic_store_explicit(&self->_avsbAwaitingIdr, true, memory_order_release);
+                    atomic_store_explicit(&self->_avsbResetDecoderOnNextIdr, true, memory_order_release);
+                }
+            } else {
+                BOOL needsFlush = [self _displayLayerNeedsFlushLocked];
+                BOOL flaggedRecovery = atomic_exchange_explicit(&self->_avsbNeedsRecovery, false, memory_order_acq_rel);
+                if (needsFlush || flaggedRecovery) {
+                    [self _flushDisplayLayerLocked:NO];
+                    if (!isProRes) {
+                        atomic_store_explicit(&self->_avsbResetDecoderOnNextIdr, true, memory_order_release);
+                        if (du->frameType != FRAME_TYPE_IDR) {
+                            atomic_store_explicit(&self->_avsbAwaitingIdr, true, memory_order_release);
+                            self->_avsbLastIdrRequestTime = CACurrentMediaTime();
+                            needIdr = YES;
+                        }
+                    }
+                }
+
+                BOOL awaitingIdr = NO;
+                if (!needIdr && !isProRes && atomic_load_explicit(&self->_avsbAwaitingIdr, memory_order_acquire)) {
+                    if (du->frameType == FRAME_TYPE_IDR) {
+                        atomic_store_explicit(&self->_avsbAwaitingIdr, false, memory_order_release);
+                    } else {
+                        awaitingIdr = YES;
+                    }
+                }
+
+                if (!needIdr && !awaitingIdr) {
+                    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
+                    if (attachments && CFArrayGetCount(attachments) > 0) {
+                        CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+                        if (_framePacingMode == FramePacingModeOff) {
+                            CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+                        }
+                        if (!isProRes) {
+                            CFDictionarySetValue(dict,
+                                                 kCMSampleAttachmentKey_NotSync,
+                                                 (du->frameType == FRAME_TYPE_IDR) ? kCFBooleanFalse : kCFBooleanTrue);
+                        }
+                    }
+
+                    if (!isProRes &&
+                        du->frameType == FRAME_TYPE_IDR &&
+                        atomic_exchange_explicit(&self->_avsbResetDecoderOnNextIdr, false, memory_order_acq_rel)) {
+                        CMSetAttachment(sampleBuffer,
+                                        kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding,
+                                        kCFBooleanTrue,
+                                        kCMAttachmentMode_ShouldNotPropagate);
+                    }
+
+                    [self _enqueueSampleBufferLocked:sampleBuffer];
+                    didEnqueue = YES;
+
+                    if ([self _displayLayerNeedsFlushLocked]) {
+                        layerError = [self _displayLayerErrorLocked];
+                        [self _flushDisplayLayerLocked:NO];
+                        if (!isProRes) {
+                            atomic_store_explicit(&self->_avsbAwaitingIdr, true, memory_order_release);
+                            atomic_store_explicit(&self->_avsbResetDecoderOnNextIdr, true, memory_order_release);
+                            self->_avsbLastIdrRequestTime = CACurrentMediaTime();
+                            needIdr = YES;
+                        }
+                    }
+                }
             }
         }
 
-        // Enqueue the next frame
-        if(appDidEnterBackgroundWithoutPip) [self->_displayLayer flush];
-        else [self->_displayLayer enqueueSampleBuffer:sampleBuffer];
+        if (layerError != nil) {
+            Log(LOG_E, @"AVSB display layer entered failed state after enqueue: %@", layerError);
+        }
 
-        if (du->frameType == FRAME_TYPE_IDR && (!isProRes || !self->_firstFrameShown)) {
+        if (needIdr) {
+            CFRelease(frameBlockBuffer);
+            CFRelease(sampleBuffer);
+            return DR_NEED_IDR;
+        }
+
+        if (didEnqueue && du->frameType == FRAME_TYPE_IDR && (!isProRes || !self->_firstFrameShown)) {
             self->_firstFrameShown = YES;
             dispatch_block_t showBlock = ^{
                 // Ensure the layer is visible now
@@ -1552,14 +2274,24 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             }
         }
     } else {
+        if (!isProRes && du->frameType != FRAME_TYPE_IDR &&
+            atomic_load_explicit(&_decompressionSessionNeedsReset, memory_order_acquire)) {
+            CFRelease(frameBlockBuffer);
+            CFRelease(sampleBuffer);
+            return DR_NEED_IDR;
+        }
         OSStatus decodeStatus = [self decodeFrameWithSampleBuffer:sampleBuffer
                                                       frameNumber:du->frameNumber
                                                         frameType:du->frameType
                                                   decodeStartTime:decodeStartTime];
+        if (decodeStatus != noErr) {
+            CFRelease(frameBlockBuffer);
+            CFRelease(sampleBuffer);
+            return DR_NEED_IDR;
+        }
     }
 
     // Dereference the buffers
-    CFRelease(dataBlockBuffer);
     CFRelease(frameBlockBuffer);
     CFRelease(sampleBuffer);
 
@@ -1570,18 +2302,25 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                             frameNumber:(int)frameNumber
                               frameType:(int)frameType
                         decodeStartTime:(CFTimeInterval)decodeStartTime {
+    if (self->_appInBackground && appDidEnterBackgroundWithoutPip) {
+        return noErr;
+    }
+
     CMVideoFormatDescriptionRef frameFormat = CMSampleBufferGetFormatDescription(sampleBuffer);
     // ARC captures a strong owner in the output handler and its queued work.
     // A later IDR may replace _formatDesc before this frame reaches _vtq.
     id frameFormatOwner = (__bridge id)frameFormat;
-    // Synchronize access to decompression session to prevent race conditions during background/foreground transitions
+    // Synchronize access to decompression session creation/submission without ever invalidating synchronously under the lock.
     @synchronized(self) {
         // Check if we need to create/recreate the decompression session.
-        // ProRes is intra-only (every frame is IDR), so reuse the session unless format changed.
+        // ProRes is intra-only (every frame is IDR), so reuse the session unless format changed;
+        // for H.264/HEVC/AV1, also reuse across healthy IDRs unless format changed or a prior decode errored.
         BOOL isProRes = (self->_videoFormat & VIDEO_FORMAT_MASK_PRORES) != 0;
-        BOOL needsNewSession = (_decompressionSession == nil || (!isProRes && frameType == FRAME_TYPE_IDR));
+        BOOL needsReset = atomic_load_explicit(&_decompressionSessionNeedsReset, memory_order_acquire);
+        BOOL invalidated = atomic_load_explicit(&_decompressionSessionInvalidated, memory_order_acquire);
+        BOOL needsNewSession = (_decompressionSession == nil || invalidated || (!isProRes && frameType == FRAME_TYPE_IDR && needsReset));
 
-        // Also check if the session might have been invalidated by iOS during background
+        // Also check if the session might have been invalidated by iOS during background or format changed
         if (!needsNewSession && _decompressionSession != nil) {
             Boolean isValid = VTDecompressionSessionCanAcceptFormatDescription(_decompressionSession, frameFormat);
             if (!isValid) {
@@ -1599,33 +2338,41 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             return kVTInvalidSessionErr;
         }
 
+        uint64_t sessionGeneration = atomic_load_explicit(&_decompressionSessionGeneration, memory_order_acquire);
         OSStatus status = VTDecompressionSessionDecodeFrameWithOutputHandler(
             _decompressionSession,
             sampleBuffer,
-            0,
+            kVTDecodeFrame_EnableAsynchronousDecompression,
             NULL,
             ^(OSStatus status, VTDecodeInfoFlags infoFlags, CVImageBufferRef _Nullable imageBuffer, CMTime presentationTimestamp, CMTime presentationDuration) {
+                (void)infoFlags;
+                if (atomic_load_explicit(&self->_decompressionSessionGeneration, memory_order_acquire) != sessionGeneration) {
+                    return;
+                }
                 if (status != noErr || !imageBuffer) {
+                    bool alreadyNeedsReset = atomic_exchange_explicit(&self->_decompressionSessionNeedsReset, true, memory_order_acq_rel);
+                    if (status == kVTInvalidSessionErr) {
+                        atomic_store_explicit(&self->_decompressionSessionInvalidated, true, memory_order_release);
+                    }
                     NSError *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
                     Log(LOG_E, @"Decompression session error: %@", error);
-                    if (status == kVTInvalidSessionErr) {
-                        // The session was invalidated by the OS. Destroy our reference
-                        // so it gets recreated on the next IDR frame.
-                        @synchronized(self) {
-                            if (self->_decompressionSession) {
-                                VTDecompressionSessionInvalidate(self->_decompressionSession);
-                                CFRelease(self->_decompressionSession);
-                                self->_decompressionSession = nil;
-                            }
-                        }
+                    if (!alreadyNeedsReset) {
+                        LiRequestIdrFrame(); // Request a single IDR to restart the stream without flooding
                     }
-                    LiRequestIdrFrame(); // Request an IDR to restart the stream
                     return;
                 }
 
-                // Retain the output buffer, without copying pixels. The existing
-                // serial processing queue also owns the AVSB format cache now.
+                // Retain the output buffer without copying pixels.
                 CVPixelBufferRef pixelBuffer = CVPixelBufferRetain((CVPixelBufferRef)imageBuffer);
+
+                if (self->_renderingBackend == RENDER_METAL && self->_frameInterpolator == nil) {
+                    int queuedFrameType = isProRes ? FRAME_TYPE_PFRAME : frameType;
+                    Frame *frame = [[Frame alloc] initWithPixelBufffer:pixelBuffer frameNumber:frameNumber frameType:queuedFrameType pts:presentationTimestamp];
+                    [frame setFormatDesc:(__bridge CMVideoFormatDescriptionRef)frameFormatOwner];
+                    [self _enqueueDecodedFrame:frame recordDecodeTime:YES decodeStartTime:decodeStartTime];
+                    return;
+                }
+
                 dispatch_async(self->_vtq, ^{
                     Frame *frame = nil;
                     if (self->_renderingBackend == RENDER_AVSB) {
@@ -1659,10 +2406,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                         int queuedFrameType = isProRes ? FRAME_TYPE_PFRAME : frameType;
                         frame = [[Frame alloc] initWithPixelBufffer:pixelBuffer frameNumber:frameNumber frameType:queuedFrameType pts:presentationTimestamp];
                         [frame setFormatDesc:(__bridge CMVideoFormatDescriptionRef)frameFormatOwner];
-                        if (!self->_firstFrameShown) {
-                            self->_firstFrameShown = YES;
-                            [self->_callbacks videoContentShown];
-                        }
+                        [self _notifyFirstFrameShownIfNeeded];
                     }
 
                     FrameInterpolator *interpolator = self->_frameInterpolator;
@@ -1695,10 +2439,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
                                     [[ImGuiPlots sharedInstance] observeFloat:PLOT_DROPPED value:framesDropped];
 
-                                    if (self->_lastHostFramePts > 0.0 && frame.pts > self->_lastHostFramePts) {
-                                        [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - self->_lastHostFramePts) * 1000.0];
+                                    CFTimeInterval prevHostPts = 0.0;
+                                    os_unfair_lock_lock(&self->_metricsLock);
+                                    prevHostPts = self->_lastHostFramePts;
+                                    if (frame.pts > prevHostPts) {
+                                        self->_lastHostFramePts = frame.pts;
                                     }
-                                    self->_lastHostFramePts = frame.pts;
+                                    os_unfair_lock_unlock(&self->_metricsLock);
+                                    if (prevHostPts > 0.0 && frame.pts > prevHostPts) {
+                                        [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - prevHostPts) * 1000.0];
+                                    }
 
                                     static PlotMetrics decodeMetrics = {};
                                     [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_DECODE value:(CACurrentMediaTime() - decodeStartTime) * 1000.0 plotMetrics:&decodeMetrics];
@@ -1709,27 +2459,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                         return;
                     }
 
-                    int framesDropped = [self->_frameQueue enqueue:frame withSlackSize:3];
-
-                    if (!self->_appInBackground) {
-                        static PlotMetrics frameQueueMetrics = {};
-                        [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_QUEUED_FRAMES value:[self->_frameQueue count] plotMetrics:&frameQueueMetrics];
-                        [self safeCopyMetricsTo:&self->_frameQueueMetrics from:&frameQueueMetrics];
-
-                        [[ImGuiPlots sharedInstance] observeFloat:PLOT_DROPPED value:framesDropped];
-
-                        // It's important we capture host metrics on the incoming thread, as this frame object
-                        // may have been dropped by the above enqueue
-                        if (self->_lastHostFramePts > 0.0 && frame.pts > self->_lastHostFramePts) {
-                            [[ImGuiPlots sharedInstance] observeFloat:PLOT_HOST_FRAMETIME value:(frame.pts - self->_lastHostFramePts) * 1000.0];
-                        }
-                        self->_lastHostFramePts = frame.pts;
-
-                        // Decode time is not graphed because it is marked as hidden, but we can use the same mechanism for the value used by stats
-                        static PlotMetrics decodeMetrics = {};
-                        [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_DECODE value:(CACurrentMediaTime() - decodeStartTime) * 1000.0 plotMetrics:&decodeMetrics];
-                        [self safeCopyMetricsTo:&self->_decodeMetrics from:&decodeMetrics];
-                    }
+                    [self _enqueueDecodedFrame:frame recordDecodeTime:YES decodeStartTime:decodeStartTime];
                 });
             });
 
@@ -1818,9 +2548,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 - (void)safeCopyMetricsTo:(PlotMetrics *)dst from:(PlotMetrics *)src {
     if (dst != nil && src != nil) {
-        dispatch_sync(_sq, ^{
-            memcpy(dst, src, sizeof(PlotMetrics));
-        });
+        os_unfair_lock_lock(&_metricsLock);
+        memcpy(dst, src, sizeof(PlotMetrics));
+        os_unfair_lock_unlock(&_metricsLock);
     }
 }
 
@@ -1831,11 +2561,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         stats->renderingBackendString = @"AVSampleBuffer";
     }
 
-    dispatch_sync(_sq, ^{
-        memcpy(&stats->decodeMetrics, &_decodeMetrics, sizeof(PlotMetrics));
-        memcpy(&stats->frameQueueMetrics, &_frameQueueMetrics, sizeof(PlotMetrics));
-        [_frameQueue.frameDropMetrics copyMetrics:&stats->frameDropMetrics];
-    });
+    os_unfair_lock_lock(&_metricsLock);
+    memcpy(&stats->decodeMetrics, &_decodeMetrics, sizeof(PlotMetrics));
+    memcpy(&stats->frameQueueMetrics, &_frameQueueMetrics, sizeof(PlotMetrics));
+    os_unfair_lock_unlock(&_metricsLock);
+    [_frameQueue.frameDropMetrics copyMetrics:&stats->frameDropMetrics];
 }
 
 - (uint64_t)renderedInterpolatedFrameCount {
@@ -1896,17 +2626,42 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 }
 
-- (void)resetFramePacing {
-    // Ensure this only runs for the AVSampleBuffer rendering backend and that the display link exists.
-    if (_renderingBackend == RENDER_AVSB && _displayLink) {
-        [self restartDisplayLinkForInterpolationEnabled:self->_frameInterpolator.isEnabled];
-    } else if (_renderingBackend == RENDER_METAL) {
-        @synchronized(self) {
-            if (_decompressionSession != nil) {
-                VTDecompressionSessionInvalidate(_decompressionSession);
-                CFRelease(_decompressionSession);
-                _decompressionSession = nil;
+- (void)pauseForBackground {
+    atomic_store_explicit(&_avsbNeedsRecovery, true, memory_order_release);
+    if (_renderingBackend == RENDER_AVSB) {
+        BOOL isProRes = (_videoFormat & VIDEO_FORMAT_MASK_PRORES) != 0;
+        BOOL directSubmitMode = (_framePacingMode == FramePacingModeLegacy || _framePacingMode == FramePacingModeOff);
+        if (directSubmitMode && !isProRes) {
+            atomic_store_explicit(&_avsbAwaitingIdr, true, memory_order_release);
+            atomic_store_explicit(&_avsbResetDecoderOnNextIdr, true, memory_order_release);
+        }
+        @synchronized(_displayLayerLock) {
+            [self _flushDisplayLayerLocked:NO];
+        }
+        dispatch_block_t pauseBlock = ^{
+            if (self->_displayLink) {
+                self->_displayLink.paused = YES;
             }
+        };
+        if ([NSThread isMainThread]) {
+            pauseBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), pauseBlock);
+        }
+    }
+}
+
+- (void)resetFramePacing {
+    _appInBackground = NO;
+    if (_renderingBackend == RENDER_AVSB) {
+        [self _recoverAVSBDisplayLayerAndRequestIdr:YES];
+        if (_displayLink) {
+            [self restartDisplayLinkForInterpolationEnabled:self->_frameInterpolator.isEnabled];
+        }
+    } else if (_renderingBackend == RENDER_METAL) {
+        [self invalidateDecompressionSession];
+        if ((_videoFormat & VIDEO_FORMAT_MASK_PRORES) == 0) {
+            atomic_store_explicit(&_decompressionSessionNeedsReset, true, memory_order_release);
         }
         LiRequestIdrFrame();
     }

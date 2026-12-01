@@ -314,6 +314,8 @@
                 } else {
                     rendererWithPacing = @"AVSampleBuffer (Legacy Pacing)";
                 }
+            } else if (framePacingMode == FramePacingModeOff && [stats.renderingBackendString hasPrefix:@"Metal"]) {
+                rendererWithPacing = [stats.renderingBackendString stringByReplacingOccurrencesOfString:@"Metal" withString:@"Metal (No Pacing)"];
             }
             
             return [LocalizationHelper localizedStringForKey:@"%@ (Codec: %@, %@)\n"

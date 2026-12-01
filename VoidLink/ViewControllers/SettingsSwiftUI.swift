@@ -2473,12 +2473,12 @@ final class SettingsSession: NSObject, ObservableObject {
     var framePacingOptions: [SettingsPickerOption<Int>] {
         [
             .init(value: FramePacingMode.off.rawValue, title: "Off".localized, isEnabled: !isStreaming),
-            .init(value: FramePacingMode.legacy.rawValue, title: "Legacy".localized, isEnabled: !isStreaming),
+            .init(value: FramePacingMode.legacy.rawValue, title: "Legacy".localized, isEnabled: !isStreaming && !usesMetal),
             .init(value: FramePacingMode.queue.rawValue, title: "Queue Buffering".localized),
             .init(
                 value: FramePacingMode.interpolation.rawValue,
                 title: "×2 Interpolation".localized,
-                isEnabled: FrameInterpolator.deviceSupportsInterpolation && !(isStreaming && itemRegistry.frameRate.value == 120)
+                isEnabled: !usesMetal && FrameInterpolator.deviceSupportsInterpolation && !(isStreaming && itemRegistry.frameRate.value == 120)
             )
         ]
     }
@@ -2512,7 +2512,7 @@ final class SettingsSession: NSObject, ObservableObject {
         return false
     }
 
-    var framePacingEnabled: Bool { !usesMetal }
+    var framePacingEnabled: Bool { !usesMetal || !isStreaming }
 
     /// Single declarative source for Video row identity and state rules. The
     /// renderer, navigation registry and Favorite migration can consume this
@@ -2599,7 +2599,7 @@ final class SettingsSession: NSObject, ObservableObject {
                 \.framePacing,
                 setValue: { session, _, newValue in
                     session.setFramePacing(newValue)
-                    if newValue != FramePacingMode.queue.rawValue {
+                    if newValue != FramePacingMode.queue.rawValue && !session.usesMetal {
                         session.itemRegistry.enableGraphs.value = false
                     }
                 },
@@ -3857,7 +3857,7 @@ final class SettingsSession: NSObject, ObservableObject {
                     $0.itemRegistry.framePacing.value == FramePacingMode.queue.rawValue
                     || $0.itemRegistry.renderingBackend.value == SettingsRenderingBackend.metal.rawValue
                 },
-                isEnabled: { $0.itemRegistry.framePacing.value == FramePacingMode.queue.rawValue },
+                isEnabled: { $0.itemRegistry.framePacing.value == FramePacingMode.queue.rawValue || $0.usesMetal },
                 hasInfo: true,
                 onValueChanged: { session in
                     session.performanceGraphChanged()
@@ -4343,7 +4343,8 @@ final class SettingsSession: NSObject, ObservableObject {
         guard framePacingEnabled,
               framePacingOptions.first(where: { $0.value == value })?.isEnabled == true else { return }
         let previousValue = itemRegistry.framePacing.value
-        if (value == FramePacingMode.off.rawValue || value == FramePacingMode.legacy.rawValue),
+        if !(usesMetal && value == FramePacingMode.off.rawValue),
+           (value == FramePacingMode.off.rawValue || value == FramePacingMode.legacy.rawValue),
            previousValue == FramePacingMode.queue.rawValue || previousValue == FramePacingMode.interpolation.rawValue {
             let alert = UIAlertController(
                 title: "Tips".localized,
@@ -5678,7 +5679,10 @@ final class SettingsSession: NSObject, ObservableObject {
             itemRegistry.fullColorRange.value = false
         }
         if usesMetal {
-            itemRegistry.framePacing.value = FramePacingMode.queue.rawValue
+            if itemRegistry.framePacing.value != FramePacingMode.off.rawValue &&
+               itemRegistry.framePacing.value != FramePacingMode.queue.rawValue {
+                itemRegistry.framePacing.value = FramePacingMode.queue.rawValue
+            }
             itemRegistry.pictureInPicture.value = false
         }
         if !pipEnabled { itemRegistry.pictureInPicture.value = false }

@@ -17,6 +17,7 @@
 #import "ImGuiPlots.h"
 
 #include <Limelight.h>
+#include <stdatomic.h>
 
 #define MAX_VIDEO_PLANES 3
 
@@ -119,10 +120,17 @@ static void setCurrentColorSpaceName(NSString *name) {
     }
 }
 
+typedef struct {
+    CVMetalTextureRef refs[MAX_VIDEO_PLANES];
+    size_t count;
+} FrameMetalTextures;
+
 @implementation MetalVideoRenderer {
     dispatch_queue_t _sq;
     id<MTLDevice> _device;
     float _framerate;
+    FramePacingMode _framePacingMode;
+    NSUInteger _maxFramesInFlight;
     id<ConnectionCallbacks> _callbacks;
     id<MTLCommandQueue> _commandQueue;
     id<MTLLibrary> _shaderLibrary;
@@ -137,7 +145,6 @@ static void setCurrentColorSpaceName(NSString *name) {
     BOOL _lastIs10Bit;
     MTLRenderPassDescriptor *_renderPassDescriptor;
     CVMetalTextureCacheRef _textureCache;
-    CVMetalTextureRef _cvMetalTextures[MAX_VIDEO_PLANES];
 
     float _currentEDRHeadroom;
     int _lastColorSpace;
@@ -154,6 +161,7 @@ static void setCurrentColorSpaceName(NSString *name) {
 
     // https://developer.apple.com/documentation/metal/synchronizing-cpu-and-gpu-work?language=objc
     dispatch_semaphore_t _inFlightSemaphore;
+    atomic_int _acquiredSlots;
 }
 
 @synthesize inFlightSemaphore = _inFlightSemaphore;
@@ -167,6 +175,8 @@ static void setCurrentColorSpaceName(NSString *name) {
         _device = device;
         _colorPixelFormat = drawablePixelFormat;
         _framerate = currentSettings.framerate.floatValue;
+        _framePacingMode = (FramePacingMode)[currentSettings.framePacingMode integerValue];
+        _maxFramesInFlight = (_framePacingMode == FramePacingModeOff) ? 2 : MaxFramesInFlight;
         _hdrEnabled = currentSettings.enableHdr;
         _commandQueue = [_device newCommandQueue];
         _currentEDRHeadroom = 1.0f;
@@ -179,7 +189,8 @@ static void setCurrentColorSpaceName(NSString *name) {
         MTLResourceOptions bufferOptions = MTLResourceStorageModeShared;
         _CscParamsBuffer = [_device newBufferWithBytes:(void *)&defaultParamBuffer length:sizeof(defaultParamBuffer) options:bufferOptions];
         _lastPresented = 0.0f;
-        _inFlightSemaphore = dispatch_semaphore_create(MaxFramesInFlight);
+        _inFlightSemaphore = dispatch_semaphore_create(_maxFramesInFlight);
+        atomic_init(&_acquiredSlots, 0);
         _isStopping = NO;
 
         CFStringRef keys[1] = {kCVMetalTextureUsage};
@@ -196,17 +207,16 @@ static void setCurrentColorSpaceName(NSString *name) {
         if (@available(iOS 14.0, *)) _nonFullHdrColorSpace = kCGColorSpaceITUR_2100_PQ;
         else _nonFullHdrColorSpace =  kCGColorSpaceITUR_2020;
         _nonFullHdrPixelFormat = MTLPixelFormatRGBA16Float;
-
-        // Initialize texture array to NULL
-        for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
-            _cvMetalTextures[i] = NULL;
-        }
     }
     return self;
 }
 
 - (void)dealloc {
     Log(LOG_I, @"MetalVideoRenderer dealloc");
+
+    while (atomic_load_explicit(&_acquiredSlots, memory_order_acquire) > 0) {
+        [self releaseFrameSlot];
+    }
 
     if (_commandQueue) {
         _commandQueue = nil;
@@ -227,14 +237,6 @@ static void setCurrentColorSpaceName(NSString *name) {
     }
     _pyrowavePipelineState = nil;
     _pyrowavePipelinePixelFormat = MTLPixelFormatInvalid;
-    
-    // Clean up any remaining Metal textures
-    for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
-        if (_cvMetalTextures[i]) {
-            CFRelease(_cvMetalTextures[i]);
-            _cvMetalTextures[i] = NULL;
-        }
-    }
     
     // Properly release texture cache
     if (_textureCache) {
@@ -409,13 +411,6 @@ static void setCurrentColorSpaceName(NSString *name) {
     int colorspace = [self getFrameColorspaceAndRange:frame isFullRange:&fullRange];
     if (colorspace != _lastColorSpace || fullRange != _lastFullRange ||
         (isMetalPlanes && (frameIsHdr != _lastIsHdr || frameIs10Bit != _lastIs10Bit))) {
-        // Clean up any pending textures before colorspace change
-        for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
-            if (_cvMetalTextures[i]) {
-                CFRelease(_cvMetalTextures[i]);
-                _cvMetalTextures[i] = NULL;
-            }
-        }
         // Flush texture cache to avoid memory accumulation
         if (_textureCache) {
             CVMetalTextureCacheFlush(_textureCache, 0);
@@ -612,6 +607,7 @@ static void setCurrentColorSpaceName(NSString *name) {
     @autoreleasepool {
         BOOL submitted = NO;
         BOOL isMetalPlanes = NO;
+        FrameMetalTextures frameTextures = { { NULL, NULL, NULL }, 0 };
         @try {
             if (self.isStopping) {
                 Log(LOG_I, @"[MetalVideoRenderer] isStopping");
@@ -771,11 +767,12 @@ static void setCurrentColorSpaceName(NSString *name) {
                                                                              CVPixelBufferGetWidth(imageBuffer),
                                                                              CVPixelBufferGetHeight(imageBuffer),
                                                                              0,
-                                                                             &_cvMetalTextures[0]);
+                                                                             &frameTextures.refs[0]);
                     if (err != kCVReturnSuccess) {
                         Log(LOG_E, @"CVMetalTextureCacheCreateTextureFromImage() failed for BGRA: %d", err);
                         return;
                     }
+                    frameTextures.count = 1;
                 } else {
                     size_t actualPlanes = CVPixelBufferGetPlaneCount(imageBuffer);
                     for (size_t i = 0; i < actualPlanes; i++) {
@@ -811,11 +808,12 @@ static void setCurrentColorSpaceName(NSString *name) {
                                                                                  CVPixelBufferGetWidthOfPlane(imageBuffer, i),
                                                                                  CVPixelBufferGetHeightOfPlane(imageBuffer, i),
                                                                                  i,
-                                                                                 &_cvMetalTextures[i]);
+                                                                                 &frameTextures.refs[i]);
                         if (err != kCVReturnSuccess) {
                             Log(LOG_E, @"CVMetalTextureCacheCreateTextureFromImage() failed: %d", err);
                             return;
                         }
+                        frameTextures.count = i + 1;
                     }
                 }
             }
@@ -845,12 +843,12 @@ static void setCurrentColorSpaceName(NSString *name) {
                 }
             } else if (isPackedFormat) {
                 // For packed formats, we only have one texture
-                [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(_cvMetalTextures[0]) atIndex:0];
+                [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(frameTextures.refs[0]) atIndex:0];
             } else {
                 // For planar formats, set multiple textures
                 size_t actualPlanes = CVPixelBufferGetPlaneCount(imageBuffer);
                 for (size_t i = 0; i < actualPlanes; i++) {
-                    [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(_cvMetalTextures[i]) atIndex:i];
+                    [renderEncoder setFragmentTexture:CVMetalTextureGetTexture(frameTextures.refs[i]) atIndex:i];
                 }
             }
 
@@ -881,55 +879,66 @@ static void setCurrentColorSpaceName(NSString *name) {
 #endif
 
             // signal semaphore, compute GPU time average, and clear textures
-            __block dispatch_semaphore_t block_semaphore = _inFlightSemaphore;
-            __block size_t texturesToClean = isMetalPlanes ? 0 : (isPackedFormat ? 1 : CVPixelBufferGetPlaneCount(imageBuffer));
+            __block FrameMetalTextures blockTextures = frameTextures;
             [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
                 (void)frame;
-                dispatch_semaphore_signal(block_semaphore);
+                [strongSelf releaseFrameSlot];
 
                 const CFTimeInterval GPUTime = cb.GPUEndTime - cb.GPUStartTime;
                 if (GPUTime > 0.0 && GPUTime < 1.0) {
                     const double alpha = 0.25f;
-                    self.averageGPUTime = (GPUTime * alpha) + (self.averageGPUTime * (1.0 - alpha));
+                    strongSelf.averageGPUTime = (GPUTime * alpha) + (strongSelf.averageGPUTime * (1.0 - alpha));
                 }
 
                 // Free textures after completion of rendering
-                for (size_t i = 0; i < texturesToClean; i++) {
-                    if (self->_cvMetalTextures[i]) {
-                        CFRelease(self->_cvMetalTextures[i]);
-                        self->_cvMetalTextures[i] = NULL;
+                for (size_t i = 0; i < blockTextures.count; i++) {
+                    if (blockTextures.refs[i]) {
+                        CFRelease(blockTextures.refs[i]);
+                        blockTextures.refs[i] = NULL;
                     }
                 }
 
-                if (texturesToClean > 0) {
-                    CVMetalTextureCacheFlush(self->_textureCache, 0);
+                if (blockTextures.count > 0 && strongSelf->_textureCache) {
+                    CVMetalTextureCacheFlush(strongSelf->_textureCache, 0);
                 }
             }];
 
 #if TARGET_OS_SIMULATOR
             [commandBuffer presentDrawable:drawable];
 #else
-            // present for a minimum duration for best frame pacing
-            [commandBuffer presentDrawable:drawable afterMinimumDuration:1.0f / _framerate];
+            if (_framePacingMode == FramePacingModeOff) {
+                [commandBuffer presentDrawable:drawable];
+            } else {
+                // present for a minimum duration for best frame pacing
+                [commandBuffer presentDrawable:drawable afterMinimumDuration:1.0f / _framerate];
+            }
 #endif
 
             submitted = YES;
             [commandBuffer commit];
-            if (!isMetalPlanes) {
-                [commandBuffer waitUntilCompleted];
-            }
         } @finally {
             if (!submitted) {
-                if (!isMetalPlanes) {
-                    for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
-                        if (_cvMetalTextures[i]) {
-                            CFRelease(_cvMetalTextures[i]);
-                            _cvMetalTextures[i] = NULL;
-                        }
+                for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
+                    if (frameTextures.refs[i]) {
+                        CFRelease(frameTextures.refs[i]);
+                        frameTextures.refs[i] = NULL;
                     }
                 }
+                [self releaseFrameSlot];
+            }
+        }
+    }
+}
+
+- (void)releaseFrameSlot {
+    int current = atomic_load_explicit(&_acquiredSlots, memory_order_acquire);
+    while (current > 0) {
+        if (atomic_compare_exchange_weak_explicit(&_acquiredSlots, &current, current - 1,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            if (_inFlightSemaphore != nil) {
                 dispatch_semaphore_signal(_inFlightSemaphore);
             }
+            return;
         }
     }
 }
@@ -947,6 +956,7 @@ static void setCurrentColorSpaceName(NSString *name) {
         return NO;
     }
 
+    atomic_fetch_add_explicit(&_acquiredSlots, 1, memory_order_acq_rel);
     return YES;
 }
 
@@ -954,19 +964,6 @@ static void setCurrentColorSpaceName(NSString *name) {
     if (!self.isStopping) {
         self.isStopping = YES;
         Log(LOG_I, @"[MetalVideoRenderer] shutdown");
-
-        // Ensure no rendering is in flight
-        for (NSUInteger i = 0; i < MaxFramesInFlight; i++) {
-            dispatch_semaphore_signal(_inFlightSemaphore);
-        }
-        
-        // Clean up any pending Metal textures
-        for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
-            if (_cvMetalTextures[i]) {
-                CFRelease(_cvMetalTextures[i]);
-                _cvMetalTextures[i] = NULL;
-            }
-        }
         
         // Flush texture cache to free memory
         if (_textureCache) {

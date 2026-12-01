@@ -27,7 +27,7 @@ import UIKit
         let token: String?
     }
 
-    private static let queue = DispatchQueue(label: "com.voidlink.usb-tunnel")
+    private static let queue = DispatchQueue(label: "com.voidlink.usb-tunnel", qos: .userInteractive)
     private static let port: NWEndpoint.Port = 41849
     private static let maxPeers = 32
     private static let serviceCount = 7
@@ -45,12 +45,35 @@ import UIKit
     private final class Peer {
         let local: NWConnection
         let datagrams: Bool
+        let relayQueue: DispatchQueue
         var usb: NWConnection?
         var finishedDirections = 0
+        private let lock = NSLock()
+        private var closed = false
 
-        init(local: NWConnection, datagrams: Bool) {
+        init(local: NWConnection, datagrams: Bool, relayQueue: DispatchQueue) {
             self.local = local
             self.datagrams = datagrams
+            self.relayQueue = relayQueue
+        }
+
+        var isClosed: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return closed
+        }
+
+        func markClosed() {
+            lock.lock()
+            closed = true
+            lock.unlock()
+        }
+
+        func incrementFinishedDirections() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            finishedDirections += 1
+            return finishedDirections
         }
     }
 
@@ -123,8 +146,9 @@ import UIKit
                         return
                     }
                     pendingHandshakes += 1
-                    connection.start(queue: queue)
-                    readHeader(connection)
+                    let connQueue = DispatchQueue(label: "com.voidlink.usb-tunnel.usb-io", qos: .userInteractive)
+                    connection.start(queue: connQueue)
+                    readHeader(connection, connectionQueue: connQueue)
                 }
                 server.start(queue: queue)
             } catch {
@@ -135,64 +159,66 @@ import UIKit
 
     // A two-byte length header keeps bootstrap messages and the following raw
     // TCP bytes separate even if both arrive in the same USB read.
-    private static func readHeader(_ connection: NWConnection) {
+    private static func readHeader(_ connection: NWConnection, connectionQueue: DispatchQueue) {
         var waiting = true
         func finish(_ message: Message?) {
-            guard waiting else { return }
-            waiting = false
-            pendingHandshakes -= 1
-            guard let message else {
-                NSLog("USB tunnel bootstrap failed: missing or invalid header")
-                connection.cancel()
-                return
-            }
-            switch message.type {
-            case "offer":
-                guard let hostID = message.hostId, let name = message.hostName,
-                      message.directVideo == true, let ports = message.ports, ports.count == serviceCount,
-                      ports.allSatisfy({ $0 != 0 && $0 != port.rawValue }),
-                      Set(ports.prefix(3)).count == 3, Set(ports.suffix(4)).count == 4,
-                      offers.count < 8, offers[hostID] == nil else {
-                    NSLog("USB tunnel offer rejected: invalid fields, duplicate host, or offer limit reached (directVideo=%@)",
-                          String(describing: message.directVideo))
+            queue.async {
+                guard waiting else { return }
+                waiting = false
+                pendingHandshakes -= 1
+                guard let message else {
+                    NSLog("USB tunnel bootstrap failed: missing or invalid header")
                     connection.cancel()
                     return
                 }
-                let tunnel = USBStreamTunnel(control: connection, session: message.session, hostID: hostID,
-                                             hostName: name.isEmpty ? hostID.uuidString : name, ports: ports)
-                offers[hostID] = tunnel
-                NSLog("USB tunnel offer accepted")
-                tunnel.monitorControl()
-                notifyChange()
-            case "channel":
-                guard let tunnel = active, tunnel.session == message.session,
-                      let id = message.id, let peer = tunnel.peers[id], peer.usb == nil else {
+                switch message.type {
+                case "offer":
+                    guard let hostID = message.hostId, let name = message.hostName,
+                          message.directVideo == true, let ports = message.ports, ports.count == serviceCount,
+                          ports.allSatisfy({ $0 != 0 && $0 != port.rawValue }),
+                          Set(ports.prefix(3)).count == 3, Set(ports.suffix(4)).count == 4,
+                          offers.count < 8, offers[hostID] == nil else {
+                        NSLog("USB tunnel offer rejected: invalid fields, duplicate host, or offer limit reached (directVideo=%@)",
+                              String(describing: message.directVideo))
+                        connection.cancel()
+                        return
+                    }
+                    let tunnel = USBStreamTunnel(control: connection, session: message.session, hostID: hostID,
+                                                 hostName: name.isEmpty ? hostID.uuidString : name, ports: ports)
+                    offers[hostID] = tunnel
+                    NSLog("USB tunnel offer accepted")
+                    tunnel.monitorControl()
+                    notifyChange()
+                case "channel":
+                    guard let tunnel = active, tunnel.session == message.session,
+                          let id = message.id, let peer = tunnel.peers[id], peer.usb == nil else {
+                        connection.cancel()
+                        return
+                    }
+                    peer.usb = connection
+                    tunnel.startRelay(id: id, peer: peer)
+                case "video":
+                    guard let tunnel = active, tunnel.session == message.session,
+                          let pending = tunnel.pendingVideo, message.id == pending.id,
+                          let token = message.token, UUID(uuidString: token) != nil else {
+                        connection.cancel()
+                        return
+                    }
+                    tunnel.pendingVideo = nil
+                    let channel = USBStreamVideoChannel(connection: connection, queue: connectionQueue, token: token)
+                    tunnel.videoChannel = channel
+                    pending.completion(channel)
+                default:
                     connection.cancel()
-                    return
                 }
-                peer.usb = connection
-                tunnel.startRelay(id: id, peer: peer)
-            case "video":
-                guard let tunnel = active, tunnel.session == message.session,
-                      let pending = tunnel.pendingVideo, message.id == pending.id,
-                      let token = message.token, UUID(uuidString: token) != nil else {
-                    connection.cancel()
-                    return
-                }
-                tunnel.pendingVideo = nil
-                let channel = USBStreamVideoChannel(connection: connection, queue: queue, token: token)
-                tunnel.videoChannel = channel
-                pending.completion(channel)
-            default:
-                connection.cancel()
             }
         }
 
         queue.asyncAfter(deadline: .now() + .seconds(5)) {
-            if waiting { finish(nil) }
+            finish(nil)
         }
         readExactly(2, from: connection) { header in
-            guard let header, let size = decodeLength(header), (1...8192).contains(size), waiting else {
+            guard let header, let size = decodeLength(header), (1...8192).contains(size) else {
                 finish(nil)
                 return
             }
@@ -313,28 +339,33 @@ import UIKit
     private func monitorControl() {
         control.stateUpdateHandler = { [weak self] state in
             switch state {
-            case .failed, .cancelled: self?.close()
+            case .failed, .cancelled:
+                Self.queue.async { [weak self] in self?.close() }
             default: break
             }
         }
         control.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
-            self?.close()
+            Self.queue.async { [weak self] in self?.close() }
         }
     }
 
     private func openPeer(_ connection: NWConnection, service: Int) {
         guard peers.count < Self.maxPeers else { connection.cancel(); return }
         let id = allocatePeerID()
-        let peer = Peer(local: connection, datagrams: service >= 3)
+        let relayQueue = DispatchQueue(label: "com.voidlink.usb-tunnel.relay-\(id)", qos: .userInteractive)
+        let peer = Peer(local: connection, datagrams: service >= 3, relayQueue: relayQueue)
         peers[id] = peer
         connection.stateUpdateHandler = { [weak self] state in
-            guard let self, self.peers[id]?.usb == nil else { return }
             switch state {
-            case .failed, .cancelled: self.closePeer(id)
+            case .failed, .cancelled:
+                Self.queue.async { [weak self] in
+                    guard let self, self.peers[id]?.usb == nil else { return }
+                    self.closePeer(id)
+                }
             default: break
             }
         }
-        connection.start(queue: Self.queue)
+        connection.start(queue: peer.relayQueue)
         requestPeer(id: id, service: service)
         Self.queue.asyncAfter(deadline: .now() + .seconds(5)) { [weak self] in
             guard let self, self.peers[id]?.usb == nil else { return }
@@ -349,8 +380,16 @@ import UIKit
 
     private func requestPeer(id: UInt32, service: Int) {
         control.send(content: Data("OPEN \(id) \(service)\n".utf8), completion: .contentProcessed { [weak self] error in
-            if error != nil { self?.close() }
+            if error != nil {
+                Self.queue.async { [weak self] in self?.close() }
+            }
         })
+    }
+
+    private func closePeerAsync(_ id: UInt32) {
+        Self.queue.async { [weak self] in
+            self?.closePeer(id)
+        }
     }
 
     private func startRelay(id: UInt32, peer: Peer) {
@@ -359,38 +398,37 @@ import UIKit
         // state notification can arrive before the last receive callback.
         peer.local.stateUpdateHandler = nil
         if peer.datagrams {
-            sendDatagrams(id: id, from: peer.local, to: usb)
-            receiveDatagrams(id: id, from: usb, to: peer.local)
+            sendDatagrams(id: id, peer: peer, from: peer.local, to: usb)
+            receiveDatagrams(id: id, peer: peer, from: usb, to: peer.local)
         } else {
-            relayTCP(id: id, from: peer.local, to: usb)
-            relayTCP(id: id, from: usb, to: peer.local)
+            relayTCP(id: id, peer: peer, from: peer.local, to: usb)
+            relayTCP(id: id, peer: peer, from: usb, to: peer.local)
         }
     }
 
-    private func relayTCP(id: UInt32, from source: NWConnection, to target: NWConnection) {
+    private func relayTCP(id: UInt32, peer: Peer, from source: NWConnection, to target: NWConnection) {
         source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, complete, error in
-            guard let self, self.peers[id] != nil else { return }
-            guard error == nil else { self.closePeer(id); return }
+            guard let self, !peer.isClosed else { return }
+            guard error == nil else { self.closePeerAsync(id); return }
             if let data, !data.isEmpty {
                 target.send(content: data, completion: .contentProcessed { [weak self] error in
-                    if error != nil { self?.closePeer(id) }
-                    else if complete { self?.finishTCPDirection(id: id, target: target) }
-                    else { self?.relayTCP(id: id, from: source, to: target) }
+                    if error != nil { self?.closePeerAsync(id) }
+                    else if complete { self?.finishTCPDirection(id: id, peer: peer, target: target) }
+                    else { self?.relayTCP(id: id, peer: peer, from: source, to: target) }
                 })
             } else if complete {
-                self.finishTCPDirection(id: id, target: target)
+                self.finishTCPDirection(id: id, peer: peer, target: target)
             } else {
-                self.relayTCP(id: id, from: source, to: target)
+                self.relayTCP(id: id, peer: peer, from: source, to: target)
             }
         }
     }
 
-    private func finishTCPDirection(id: UInt32, target: NWConnection) {
+    private func finishTCPDirection(id: UInt32, peer: Peer, target: NWConnection) {
         target.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
-            guard let self, let peer = self.peers[id] else { return }
-            if error != nil { self.closePeer(id); return }
-            peer.finishedDirections += 1
-            if peer.finishedDirections == 2 {
+            guard let self, !peer.isClosed else { return }
+            if error != nil { self.closePeerAsync(id); return }
+            if peer.incrementFinishedDirections() == 2 {
                 // Let Network.framework drain bytes queued before both FINs.
                 Self.queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
                     self?.closePeer(id)
@@ -399,32 +437,32 @@ import UIKit
         })
     }
 
-    private func sendDatagrams(id: UInt32, from source: NWConnection, to target: NWConnection) {
+    private func sendDatagrams(id: UInt32, peer: Peer, from source: NWConnection, to target: NWConnection) {
         source.receiveMessage { [weak self] data, _, _, error in
-            guard let self, self.peers[id] != nil else { return }
-            guard error == nil, let data, data.count <= Self.maxDatagram else { self.closePeer(id); return }
+            guard let self, !peer.isClosed else { return }
+            guard error == nil, let data, data.count <= Self.maxDatagram else { self.closePeerAsync(id); return }
             var frame = Data([UInt8(data.count >> 8), UInt8(data.count & 255)])
             frame.append(data)
             target.send(content: frame, completion: .contentProcessed { [weak self] error in
-                if error != nil { self?.closePeer(id) }
-                else { self?.sendDatagrams(id: id, from: source, to: target) }
+                if error != nil { self?.closePeerAsync(id) }
+                else { self?.sendDatagrams(id: id, peer: peer, from: source, to: target) }
             })
         }
     }
 
-    private func receiveDatagrams(id: UInt32, from source: NWConnection, to target: NWConnection) {
+    private func receiveDatagrams(id: UInt32, peer: Peer, from source: NWConnection, to target: NWConnection) {
         Self.readExactly(2, from: source) { [weak self] header in
-            guard let self, self.peers[id] != nil else { return }
+            guard let self, !peer.isClosed else { return }
             guard let header, let size = Self.decodeLength(header), size <= Self.maxDatagram else {
-                self.closePeer(id)
+                self.closePeerAsync(id)
                 return
             }
             Self.readExactly(size, from: source) { [weak self] data in
-                guard let self, self.peers[id] != nil else { return }
-                guard let data else { self.closePeer(id); return }
+                guard let self, !peer.isClosed else { return }
+                guard let data else { self.closePeerAsync(id); return }
                 target.send(content: data, completion: .contentProcessed { [weak self] error in
-                    if error != nil { self?.closePeer(id) }
-                    else { self?.receiveDatagrams(id: id, from: source, to: target) }
+                    if error != nil { self?.closePeerAsync(id) }
+                    else { self?.receiveDatagrams(id: id, peer: peer, from: source, to: target) }
                 })
             }
         }
@@ -463,6 +501,7 @@ import UIKit
 
     private func closePeer(_ id: UInt32) {
         guard let peer = peers.removeValue(forKey: id) else { return }
+        peer.markClosed()
         peer.local.cancel()
         peer.usb?.cancel()
     }

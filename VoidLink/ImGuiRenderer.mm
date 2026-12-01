@@ -33,14 +33,16 @@
                         graphOpacity:(int)graphOpacity
 {
     self = [super init];
-
-    _enableGraphs = enableGraphs;
-    _graphOpacity = (float)(graphOpacity / 100.0);
-    _bounds = bounds;
-    _device = MTLCreateSystemDefaultDevice();
-    _commandQueue = [_device newCommandQueue];
-
-    _plots = [ImGuiPlots sharedInstance].plots;
+    if (self) {
+        _enableGraphs = enableGraphs;
+        _graphOpacity = (float)(graphOpacity / 100.0);
+        _bounds = bounds;
+        if (_enableGraphs) {
+            _device = MTLCreateSystemDefaultDevice();
+            _commandQueue = [_device newCommandQueue];
+        }
+        _plots = [ImGuiPlots sharedInstance].plots;
+    }
 
     return self;
 }
@@ -50,6 +52,15 @@
 
 #if !defined(IMGUI_DISABLE)
     if (_enableGraphs && !_imguiRunning) {
+        if (!_device) {
+            _device = MTLCreateSystemDefaultDevice();
+        }
+        if (!_commandQueue && _device) {
+            _commandQueue = [_device newCommandQueue];
+        }
+        if (!_device || !_commandQueue) {
+            return;
+        }
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO(); (void)io;
@@ -88,7 +99,6 @@
 {
     [super viewDidLoad];
 
-    self.mtkView.device = self.device;
     self.mtkView.delegate = self;
     self.mtkView.preferredFramesPerSecond = 60; // ImGui overlay will always render at this rate
     self.mtkView.opaque = NO;
@@ -96,10 +106,13 @@
 
     if (_enableGraphs) {
         [self ImGui_Init];
+        self.mtkView.device = self.device;
+        self.mtkView.hidden = NO;
         self.mtkView.paused = NO;
     }
     else {
         self.mtkView.paused = YES;
+        self.mtkView.hidden = YES;
     }
 }
 
@@ -107,20 +120,31 @@
 -(void)start {
     [self ImGui_Init];
     if (_enableGraphs) {
+        if (self.isViewLoaded && self.mtkView.device == nil) {
+            self.mtkView.device = self.device;
+        }
+        self.mtkView.hidden = NO;
         self.mtkView.paused = NO;
     }
 }
 
 -(void)show {
-    [self.mtkView setHidden:NO];
+    if (_enableGraphs) {
+        [self.mtkView setHidden:NO];
+    }
 }
 
 -(void)hide {
-    [self.mtkView setHidden:YES];
+    if (self.isViewLoaded) {
+        [self.mtkView setHidden:YES];
+    }
 }
 
 -(void)stop {
-    self.mtkView.paused = YES;
+    if (self.isViewLoaded) {
+        self.mtkView.paused = YES;
+        self.mtkView.hidden = YES;
+    }
     [self ImGui_Deinit];
 }
 
@@ -131,6 +155,9 @@
     // Don't render if app is in background to avoid GPU submission errors
     // Allow rendering when inactive (control center, notifications)
     if ([[UIApplication sharedApplication] applicationState] == UIApplicationStateBackground) {
+        return;
+    }
+    if (!_enableGraphs || !_imguiRunning || self.commandQueue == nil) {
         return;
     }
     

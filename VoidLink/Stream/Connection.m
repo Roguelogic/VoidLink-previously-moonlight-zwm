@@ -25,6 +25,7 @@
 
 #include "Limelight.h"
 #include "opus_multistream.h"
+#include <os/lock.h>
 #include <stdatomic.h>
 #include "VoidLink-Swift.h"
 
@@ -91,8 +92,233 @@ static VideoDecoderRenderer* renderer;
 
 static BandwidthTracker *bwTracker;
 
+#define VL_FRAME_SLAB_COUNT 12
+#define VL_FRAME_SLAB_MIN_BYTES (256 * 1024)
+#define VL_FRAME_SLAB_MAX_BYTES (2 * 1024 * 1024)
+
+typedef struct VLFrameSlabPool VLFrameSlabPool;
+
+typedef struct {
+    VLFrameSlabPool *pool;
+    unsigned char *data;
+    size_t capacity;
+    BOOL inUse;
+    uint64_t lastUsedSeq;
+} VLFrameSlabSlot;
+
+struct VLFrameSlabPool {
+    os_unfair_lock lock;
+    uint32_t liveCount; // 1 for active session + 1 per checked-out slot
+    BOOL retired;
+    uint64_t useSeq;
+    VLFrameSlabSlot slots[VL_FRAME_SLAB_COUNT];
+};
+
+// Lock ordering: activeFrameSlabPoolLock -> pool->lock (never reversed).
+static os_unfair_lock activeFrameSlabPoolLock = OS_UNFAIR_LOCK_INIT;
+static VLFrameSlabPool *activeFrameSlabPool = NULL;
+
+static VLFrameSlabPool *vlFrameSlabPoolCreate(void) {
+    VLFrameSlabPool *pool = (VLFrameSlabPool *)calloc(1, sizeof(VLFrameSlabPool));
+    if (pool == NULL) {
+        return NULL;
+    }
+    pool->lock = OS_UNFAIR_LOCK_INIT;
+    pool->liveCount = 1;
+    pool->retired = NO;
+    for (int i = 0; i < VL_FRAME_SLAB_COUNT; i++) {
+        pool->slots[i].pool = pool;
+    }
+    return pool;
+}
+
+static size_t vlFrameSlabRoundedCapacity(size_t neededSize) {
+    size_t cap = VL_FRAME_SLAB_MIN_BYTES;
+    while (cap < neededSize && cap < VL_FRAME_SLAB_MAX_BYTES) {
+        cap <<= 1;
+    }
+    return cap;
+}
+
+static void vlFrameSlabRelease(VLFrameSlabSlot *slot) {
+    if (slot == NULL || slot->pool == NULL) {
+        return;
+    }
+    VLFrameSlabPool *pool = slot->pool;
+    unsigned char *bufToFree = NULL;
+    BOOL destroyPool = NO;
+
+    os_unfair_lock_lock(&pool->lock);
+    slot->inUse = NO;
+    if (pool->retired) {
+        bufToFree = slot->data;
+        slot->data = NULL;
+        slot->capacity = 0;
+    }
+    pool->liveCount--;
+    if (pool->liveCount == 0) {
+        destroyPool = YES;
+    }
+    os_unfair_lock_unlock(&pool->lock);
+
+    if (bufToFree != NULL) {
+        free(bufToFree);
+    }
+    if (destroyPool) {
+        free(pool);
+    }
+}
+
+static void vlFrameSlabFreeBlock(void *refCon, void *doomedMemoryBlock, size_t sizeInBytes) {
+    (void)doomedMemoryBlock;
+    (void)sizeInBytes;
+    vlFrameSlabRelease((VLFrameSlabSlot *)refCon);
+}
+
+static void vlMallocFreeBlock(void *refCon, void *doomedMemoryBlock, size_t sizeInBytes) {
+    (void)doomedMemoryBlock;
+    (void)sizeInBytes;
+    free(refCon);
+}
+
+static unsigned char *vlFrameSlabAcquireActive(size_t neededSize, VLFrameSlabSlot **outSlot) {
+    if (neededSize == 0 || neededSize > VL_FRAME_SLAB_MAX_BYTES) {
+        return NULL;
+    }
+
+    int chosenIdx = -1;
+    size_t bestFitCap = SIZE_MAX;
+    uint64_t bestFitSeq = 0;
+    int emptyIdx = -1;
+    int growIdx = -1;
+    size_t growMinCap = SIZE_MAX;
+    uint64_t growOldestSeq = UINT64_MAX;
+
+    VLFrameSlabPool *pool = NULL;
+    VLFrameSlabSlot *slot = NULL;
+    unsigned char *existingBuf = NULL;
+    size_t existingCap = 0;
+
+    os_unfair_lock_lock(&activeFrameSlabPoolLock);
+    pool = activeFrameSlabPool;
+    if (pool == NULL) {
+        os_unfair_lock_unlock(&activeFrameSlabPoolLock);
+        return NULL;
+    }
+
+    os_unfair_lock_lock(&pool->lock);
+    if (pool->retired) {
+        os_unfair_lock_unlock(&pool->lock);
+        os_unfair_lock_unlock(&activeFrameSlabPoolLock);
+        return NULL;
+    }
+
+    for (int i = 0; i < VL_FRAME_SLAB_COUNT; i++) {
+        VLFrameSlabSlot *s = &pool->slots[i];
+        if (s->inUse) {
+            continue;
+        }
+        if (s->data != NULL && s->capacity >= neededSize) {
+            // Prefer smallest sufficient capacity; tie-break by MRU for cache warmth
+            if (s->capacity < bestFitCap || (s->capacity == bestFitCap && s->lastUsedSeq >= bestFitSeq)) {
+                bestFitCap = s->capacity;
+                bestFitSeq = s->lastUsedSeq;
+                chosenIdx = i;
+            }
+        } else if (s->data == NULL) {
+            if (emptyIdx < 0) {
+                emptyIdx = i;
+            }
+        } else {
+            if (s->capacity < growMinCap || (s->capacity == growMinCap && s->lastUsedSeq < growOldestSeq)) {
+                growMinCap = s->capacity;
+                growOldestSeq = s->lastUsedSeq;
+                growIdx = i;
+            }
+        }
+    }
+
+    if (chosenIdx < 0) {
+        chosenIdx = (emptyIdx >= 0) ? emptyIdx : growIdx;
+    }
+    if (chosenIdx < 0) {
+        os_unfair_lock_unlock(&pool->lock);
+        os_unfair_lock_unlock(&activeFrameSlabPoolLock);
+        return NULL;
+    }
+
+    slot = &pool->slots[chosenIdx];
+    slot->inUse = YES;
+    slot->lastUsedSeq = ++pool->useSeq;
+    pool->liveCount++;
+    existingBuf = slot->data;
+    existingCap = slot->capacity;
+    os_unfair_lock_unlock(&pool->lock);
+    os_unfair_lock_unlock(&activeFrameSlabPoolLock);
+
+    if (existingBuf == NULL || existingCap < neededSize) {
+        size_t targetCap = vlFrameSlabRoundedCapacity(neededSize);
+        unsigned char *newBuf = (unsigned char *)malloc(targetCap);
+        if (newBuf == NULL) {
+            vlFrameSlabRelease(slot);
+            return NULL;
+        }
+        if (existingBuf != NULL) {
+            free(existingBuf);
+        }
+        os_unfair_lock_lock(&pool->lock);
+        slot->data = newBuf;
+        slot->capacity = targetCap;
+        os_unfair_lock_unlock(&pool->lock);
+        existingBuf = newBuf;
+    }
+
+    *outSlot = slot;
+    return existingBuf;
+}
+
+static void vlFrameSlabPoolRetire(VLFrameSlabPool *pool) {
+    if (pool == NULL) {
+        return;
+    }
+    unsigned char *bufsToFree[VL_FRAME_SLAB_COUNT];
+    int freeCount = 0;
+    BOOL destroyPool = NO;
+
+    os_unfair_lock_lock(&pool->lock);
+    pool->retired = YES;
+    for (int i = 0; i < VL_FRAME_SLAB_COUNT; i++) {
+        if (!pool->slots[i].inUse && pool->slots[i].data != NULL) {
+            bufsToFree[freeCount++] = pool->slots[i].data;
+            pool->slots[i].data = NULL;
+            pool->slots[i].capacity = 0;
+        }
+    }
+    pool->liveCount--;
+    if (pool->liveCount == 0) {
+        destroyPool = YES;
+    }
+    os_unfair_lock_unlock(&pool->lock);
+
+    for (int i = 0; i < freeCount; i++) {
+        free(bufsToFree[i]);
+    }
+    if (destroyPool) {
+        free(pool);
+    }
+}
+
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
 {
+    VLFrameSlabPool *newPool = vlFrameSlabPoolCreate();
+    os_unfair_lock_lock(&activeFrameSlabPoolLock);
+    VLFrameSlabPool *oldPool = activeFrameSlabPool;
+    activeFrameSlabPool = newPool;
+    os_unfair_lock_unlock(&activeFrameSlabPoolLock);
+    if (oldPool != NULL) {
+        vlFrameSlabPoolRetire(oldPool);
+    }
+
     [renderer setupWithVideoFormat:videoFormat width:width height:height frameRate:redrawRate fullRange:fullColorRange request10BitCodec:request10BitCodec];
     lastFrameNumber = 0;
     activeVideoFormat = videoFormat;
@@ -106,6 +332,14 @@ int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void*
 
 void DrCleanup(void)
 {
+    os_unfair_lock_lock(&activeFrameSlabPoolLock);
+    VLFrameSlabPool *oldPool = activeFrameSlabPool;
+    activeFrameSlabPool = NULL;
+    os_unfair_lock_unlock(&activeFrameSlabPoolLock);
+    if (oldPool != NULL) {
+        vlFrameSlabPoolRetire(oldPool);
+    }
+
     [renderer cleanup];
     // Drop the static reference so the old renderer (and its decoder resources)
     // doesn't outlive the session; otherwise it stays alive until the next
@@ -260,38 +494,75 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
 
     [bwTracker addBytes:decodeUnit->fullLength];
 
+    VideoDecoderRenderer *activeRenderer = renderer;
+    if (activeRenderer == nil) {
+        return DR_OK;
+    }
+
     PLENTRY firstEntry = decodeUnit->bufferList;
     if ((activeVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0 &&
         firstEntry != NULL &&
         firstEntry->next == NULL &&
         firstEntry->bufferType == BUFFER_TYPE_PICDATA) {
-        return [renderer submitBorrowedPyroWaveBuffer:(const unsigned char *)firstEntry->data
-                                               length:firstEntry->length
-                                           decodeUnit:decodeUnit
-                                      decodeStartTime:decodeStartTime];
+        return [activeRenderer submitBorrowedPyroWaveBuffer:(const unsigned char *)firstEntry->data
+                                                     length:firstEntry->length
+                                                 decodeUnit:decodeUnit
+                                            decodeStartTime:decodeStartTime];
     }
 
-    unsigned char* data = (unsigned char*) malloc(decodeUnit->fullLength);
-    if (data == NULL) {
-        // A frame was lost due to OOM condition
-        return DR_NEED_IDR;
+    if (firstEntry != NULL &&
+        firstEntry->next == NULL &&
+        firstEntry->bufferType == BUFFER_TYPE_PICDATA) {
+        unsigned char* detachedData = NULL;
+        int detachedLength = 0;
+        void* allocPtr = LiDetachSingleBufferAllocation(decodeUnit, &detachedData, &detachedLength);
+        if (allocPtr != NULL) {
+            return [activeRenderer submitOwnedDecodeBuffer:detachedData
+                                                    length:detachedLength
+                                                  allocPtr:allocPtr
+                                                bufferType:BUFFER_TYPE_PICDATA
+                                                decodeUnit:decodeUnit
+                                           decodeStartTime:decodeStartTime];
+        }
+    }
+
+    if (decodeUnit->fullLength <= 0) {
+        return DR_OK;
+    }
+
+    size_t allocSize = (size_t)decodeUnit->fullLength;
+    VLFrameSlabSlot *slabSlot = NULL;
+    unsigned char *data = vlFrameSlabAcquireActive(allocSize, &slabSlot);
+    VLDecodeBufferFreeBlock freeBlock = NULL;
+    void *freeRefCon = NULL;
+    if (data != NULL) {
+        freeBlock = vlFrameSlabFreeBlock;
+        freeRefCon = slabSlot;
+    } else {
+        data = (unsigned char *)malloc(allocSize);
+        if (data == NULL) {
+            // A frame was lost due to OOM condition
+            return DR_NEED_IDR;
+        }
+        freeBlock = vlMallocFreeBlock;
+        freeRefCon = data;
     }
 
     PLENTRY entry = decodeUnit->bufferList;
     while (entry != NULL) {
         // Submit parameter set NALUs directly since no copy is required by the decoder
         if (entry->bufferType != BUFFER_TYPE_PICDATA) {
-            ret = [renderer submitDecodeBuffer:(unsigned char*)entry->data
-                                        length:entry->length
-                                    bufferType:entry->bufferType
-                                    decodeUnit:decodeUnit
-                               decodeStartTime:decodeStartTime];
+            ret = [activeRenderer submitDecodeBuffer:(unsigned char*)entry->data
+                                              length:entry->length
+                                          bufferType:entry->bufferType
+                                          decodeUnit:decodeUnit
+                                     decodeStartTime:decodeStartTime];
             if (ret != DR_OK) {
-                free(data);
+                freeBlock(freeRefCon, data, allocSize);
                 return ret;
             }
         }
-        else {
+        else if (entry->length > 0) {
             memcpy(&data[offset], entry->data, entry->length);
             offset += entry->length;
         }
@@ -299,12 +570,19 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
         entry = entry->next;
     }
 
-    // This function will take our picture data buffer
-    return [renderer submitDecodeBuffer:data
-                                 length:offset
-                             bufferType:BUFFER_TYPE_PICDATA
-                             decodeUnit:decodeUnit
-                        decodeStartTime:decodeStartTime];
+    if (offset <= 0) {
+        freeBlock(freeRefCon, data, allocSize);
+        return DR_OK;
+    }
+
+    // Transfer ownership of the assembled frame buffer; released via CMBlockBufferCustomBlockSource.FreeBlock
+    return [activeRenderer submitOwnedDecodeBuffer:data
+                                            length:offset
+                                         freeBlock:freeBlock
+                                        freeRefCon:freeRefCon
+                                        bufferType:BUFFER_TYPE_PICDATA
+                                        decodeUnit:decodeUnit
+                                   decodeStartTime:decodeStartTime];
 }
 
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
@@ -400,6 +678,7 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
         if (sessionError != nil) Log(LOG_W, @"[TVMic] playback fallback failed: %@", sessionError);
     }
     sessionError = nil;
+    [session setPreferredIOBufferDuration:0.005 error:nil];
     [session setActive:YES error:&sessionError];
     if (sessionError != nil) Log(LOG_W, @"[TVMic] audio session activation failed: %@", sessionError);
 #else
@@ -417,6 +696,7 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
                  options:volumeMixOption|bluetoothAudioOption|speakerOption
                    error:nil];
     if(tempSettings.redirectMic) if(@available(iOS 13.0, *)) [session setAllowHapticsAndSystemSoundsDuringRecording:YES error:nil];
+    [session setPreferredIOBufferDuration:0.005 error:nil];
     [session setActive:YES error:nil];
 #endif
     audioSessionInterrupted = false;
@@ -461,7 +741,7 @@ void ArCleanup(void)
 }
 
 + (void)setAudioBufferLimitMs:(int)milliseconds {
-    atomic_store_explicit(&audioBufferLimitMs, MIN(300, MAX(35, milliseconds)), memory_order_relaxed);
+    atomic_store_explicit(&audioBufferLimitMs, MIN(300, MAX(20, milliseconds)), memory_order_relaxed);
 }
 
 + (void)setMuteInBackground:(bool)mute {

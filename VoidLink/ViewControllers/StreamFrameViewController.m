@@ -155,7 +155,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     CustomEdgeSlideGestureRecognizer *_slideToToolboxRecognizer;
     CustomTapGestureRecognizer *_oscLayoutTapRecoginizer;
     LayoutOnScreenControlsViewController *_layoutOnScreenControlsVC;
-
+    BOOL _temporarilyDisablePointerLock;
 #endif
     MicHandler* micHandler;
 #if TARGET_OS_TV
@@ -170,7 +170,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
     _streamView.hidden = YES;
-    if (self.imguiView) {
+    if (self.imguiView && self.imguiView.isViewLoaded) {
         self.imguiView.mtkView.hidden = YES;
         Log(LOG_I, @"Hiding ImGui view for PiP start.");
     }
@@ -182,6 +182,9 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 - (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController failedToStartPictureInPictureWithError:(NSError *)error {
     Log(LOG_E, @"PiP Failed to Start: %@", error);
     _streamView.hidden = NO;
+    if (self.imguiView && self.imguiView.isViewLoaded && _settings.enableGraphs) {
+        self.imguiView.mtkView.hidden = NO;
+    }
 }
 
 - (void)pictureInPictureControllerWillStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
@@ -189,7 +192,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
     _streamView.hidden = NO;
-    if (self.imguiView) {
+    if (self.imguiView && self.imguiView.isViewLoaded && _settings.enableGraphs) {
         self.imguiView.mtkView.hidden = NO;
         Log(LOG_I, @"Showing ImGui view after PiP stop.");
     }
@@ -202,7 +205,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
 - (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL restored))completionHandler {
     _isRestoringFromPiP = YES;
     _streamView.hidden = NO;
-    if (self.imguiView) {
+    if (self.imguiView && self.imguiView.isViewLoaded && _settings.enableGraphs) {
         self.imguiView.mtkView.hidden = NO;
         Log(LOG_I, @"Showing ImGui view for PiP restore.");
     }
@@ -741,18 +744,24 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         [_overlayView removeFromSuperview];
     }
     
-    // Re-create the ImGui view to properly apply the 'enableGraphs' setting
-    if (self.imguiView && self.imguiView.mtkView) {
+    // Only instantiate and attach the ImGui MTKView when 'enableGraphs' is enabled.
+    // Leaving an unhidden transparent full-screen MTKView atop the video layer can
+    // prevent iOS direct-to-display / optimized compositing scanout.
+    if (self.imguiView) {
         [self.imguiView stop];
-        [self.imguiView.mtkView removeFromSuperview];
+        if (self.imguiView.isViewLoaded) {
+            [self.imguiView.mtkView removeFromSuperview];
+        }
         self.imguiView = nil;
     }
-    self.imguiView = [[ImGuiRenderer alloc] initWithFrame:self.view.bounds
-                                                streamFps:[_settings.framerate intValue]
-                                             enableGraphs:_settings.enableGraphs
-                                             graphOpacity:[_settings.graphOpacity intValue]];
-    self.imguiView.mtkView.userInteractionEnabled = NO;
-    [self.view addSubview:self.imguiView.mtkView];
+    if (_settings.enableGraphs) {
+        self.imguiView = [[ImGuiRenderer alloc] initWithFrame:self.view.bounds
+                                                    streamFps:[_settings.framerate intValue]
+                                                 enableGraphs:_settings.enableGraphs
+                                                 graphOpacity:[_settings.graphOpacity intValue]];
+        self.imguiView.mtkView.userInteractionEnabled = NO;
+        [self.view addSubview:self.imguiView.mtkView];
+    }
 
     // Ensure views are layered correctly
     // Metal view should be at the bottom for video rendering
@@ -764,7 +773,7 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         [self.view sendSubviewToBack:[self streamContentContainerView]];
     }
     // ImGui view should be on top for debug graphs
-    if (self.imguiView && self.imguiView.mtkView.superview) {
+    if (self.imguiView && self.imguiView.isViewLoaded && self.imguiView.mtkView.superview) {
         [self.view bringSubviewToFront:self.imguiView.mtkView];
     }
     
@@ -1447,6 +1456,13 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
             self.metalViewController = nil;
             NSLog(@"Metal renderer stopped and cleaned up.");
         }
+        if (self.imguiView) {
+            [self.imguiView stop];
+            if (self.imguiView.isViewLoaded) {
+                [self.imguiView.mtkView removeFromSuperview];
+            }
+            self.imguiView = nil;
+        }
         [NativeTouchPointer cleanUpContext];
         [[NSNotificationCenter defaultCenter] removeObserver:self];
         for(UIView* view in self.view.subviews){
@@ -1733,8 +1749,11 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     
     NSLog(@"applicationWillResignActive %f", CACurrentMediaTime());
     [_streamView saveStreamingGameProfileChanges];
+    [_streamView releaseHeldInputsForResignActive];
 
 #if !TARGET_OS_TV
+    _temporarilyDisablePointerLock = NO;
+    [PencilHandler resetDrawingState];
 #endif
 }
 
@@ -1791,14 +1810,32 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         [self.metalViewController resumeRendering];
     }
     
-    if (self.imguiView && self.imguiView.mtkView && _settings.enableGraphs) {
-        self.imguiView.mtkView.enableSetNeedsDisplay = YES;
+    if (self.imguiView && self.imguiView.isViewLoaded && _settings.enableGraphs) {
+        self.imguiView.mtkView.enableSetNeedsDisplay = NO;
         self.imguiView.mtkView.paused = NO;
         Log(LOG_I, @"Resuming ImGui renderer on foreground");
     }
     
     [self->_streamMan.videoRenderer resetFramePacing];
     _isRestoringFromPiP = NO;
+
+#if !TARGET_OS_TV
+    [PencilHandler resetDrawingState];
+    [_streamView resetPointerStateForForeground];
+    [_controllerSupport refreshMouseCallbacks];
+    if (!self.mainFrameViewcontroller.settingsExpandedInStreamView && self.presentedViewController == nil) {
+        [_streamView becomeFirstResponder];
+        if (@available(iOS 14.0, *)) {
+            [self forceReacquirePointerLockIfNeeded];
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                StreamFrameViewController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf forceReacquirePointerLockIfNeeded];
+            });
+        }
+    }
+#endif
 }
 
 // This fires when the home button is pressed
@@ -1813,13 +1850,14 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
         appDidEnterBackgroundWithoutPip = false;
     } else {
         appDidEnterBackgroundWithoutPip = true;
+        [self->_streamMan.videoRenderer pauseForBackground];
 
         if (self.metalViewController) {
             Log(LOG_I, @"Pausing Metal renderer on background");
             [self.metalViewController pauseRendering];
         }
         
-        if (self.imguiView && self.imguiView.mtkView) {
+        if (self.imguiView && self.imguiView.isViewLoaded) {
             self.imguiView.mtkView.paused = YES;
             self.imguiView.mtkView.enableSetNeedsDisplay = NO;
             Log(LOG_I, @"Pausing ImGui renderer on background");
@@ -2534,11 +2572,30 @@ static __weak StreamFrameViewController *VLSharedStreamFrameViewController = nil
     [self refreshStreamOrientationPolicyForWindow:_deviceWindow ?: self.viewIfLoaded.window ?: self.navigationController.viewIfLoaded.window];
 }
 
+- (void)forceReacquirePointerLockIfNeeded API_AVAILABLE(ios(14.0)) {
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive ||
+        self.mainFrameViewcontroller.settingsExpandedInStreamView ||
+        self.presentedViewController != nil ||
+        ![self prefersPointerLocked] ||
+        self.view.window.windowScene.pointerLockState.locked) {
+        return;
+    }
+    _temporarilyDisablePointerLock = YES;
+    [self setNeedsUpdateOfPrefersPointerLocked];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_temporarilyDisablePointerLock = NO;
+        [strongSelf setNeedsUpdateOfPrefersPointerLocked];
+    });
+}
+
 - (BOOL)prefersPointerLocked {
     // Pointer lock breaks the UIKit mouse APIs, which is a problem because
     // GCMouse is horribly broken on iOS 14.0 for certain mice. Only lock
     // the cursor if there is a GCMouse present.
-    return ([GCMouse mice].count > 0) && [_settings localMousePointerMode].intValue == MousePointerModeCaptured && !PencilHandler.isDrawing;
+    return !_temporarilyDisablePointerLock && ([GCMouse mice].count > 0) && [_settings localMousePointerMode].intValue == MousePointerModeCaptured && !PencilHandler.isDrawing;
 }
 
 #endif

@@ -30,6 +30,7 @@
 
 - (void)renderFrame:(nonnull Frame *)frame toLayer:(nonnull CAMetalLayer *)layer;
 - (BOOL)waitToRenderTo:(nonnull CAMetalLayer *)layer API_AVAILABLE(ios(13.0));
+- (void)releaseFrameSlot;
 - (void)drawableResize:(CGSize)drawableSize;
 - (void)shutdown;
 
