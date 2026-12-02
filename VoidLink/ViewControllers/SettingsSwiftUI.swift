@@ -70,7 +70,10 @@ private let settingsBitrateTable: [Double] = [
     150_000, 160_000, 170_000, 180_000, 200_000, 220_000, 240_000, 260_000, 280_000, 300_000,
     320_000, 340_000, 360_000, 380_000, 400_000, 420_000, 440_000, 460_000, 480_000, 500_000,
     520_000, 540_000, 560_000, 580_000, 600_000, 620_000, 640_000, 660_000, 680_000, 700_000,
-    720_000, 740_000, 760_000, 780_000, 800_000
+    720_000, 740_000, 760_000, 780_000, 800_000,
+    850_000, 900_000, 950_000, 1_000_000,
+    1_100_000, 1_200_000, 1_300_000, 1_400_000, 1_500_000,
+    1_600_000, 1_700_000, 1_800_000, 1_900_000, 2_000_000
 ]
 
 private func settingsBitrateIndex(for bitrate: Double) -> Int {
@@ -4397,6 +4400,14 @@ final class SettingsSession: NSObject, ObservableObject {
     func updateBitrateForCurrentResolutionAndFrameRate() {
         let dimensions = resolveVideoResolution().streamDimensions
         let fps = Double(itemRegistry.frameRate.value)
+        if itemRegistry.codec.value == VideoCodec.pyrowave.rawValue {
+            let pixels = Int(dimensions.width) * Int(dimensions.height)
+            let base60FpsKbps: Double = pixels <= (1920 * 1080) ? 220_000 : 300_000
+            let scaled = (base60FpsKbps * (max(fps, 1) / 60.0)).rounded()
+            let bitrate = min(max(scaled, 220_000), 450_000)
+            setBitrateSliderPosition(Double(settingsBitrateIndex(for: bitrate)))
+            return
+        }
         let frameRateFactor = (fps <= 60 ? fps : sqrt(fps / 60) * 60) / 30
         let resolutionFactor = defaultBitrateResolutionFactor(
             pixels: Int(dimensions.width) * Int(dimensions.height)

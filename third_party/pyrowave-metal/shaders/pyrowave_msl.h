@@ -357,11 +357,12 @@ void inverse_transform4x2(thread const bool& active_lane, thread const int& y_of
     }
 }
 
-kernel void pyrowave_idwt(constant Registers& _148 [[buffer(0)]], texture2d_array<float> uTexture [[texture(0)]], texture2d<float, access::write> uOutput [[texture(1)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
+kernel void pyrowave_idwt(constant Registers& _148 [[buffer(0)]], array<texture2d_array<float>, 3> uTextures [[texture(0)]], array<texture2d<float, access::write>, 3> uOutputs [[texture(3)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
 {
     threadgroup spvUnsafeArray<spvUnsafeArray<float2, 41>, 20> shared_block;
     uint local_index = gl_LocalInvocationIndex;
-    load_image_with_apron(shared_block, _148, gl_WorkGroupID, local_index, uTexture, uTextureSmplr);
+    uint comp = gl_WorkGroupID.z;
+    load_image_with_apron(shared_block, _148, gl_WorkGroupID, local_index, uTextures[comp], uTextureSmplr);
     inverse_transform8x2(shared_block, local_index);
     bool param = local_index < 32u;
     int param_1 = 16;
@@ -386,8 +387,8 @@ kernel void pyrowave_idwt(constant Registers& _148 [[buffer(0)]], texture2d_arra
             {
                 v = fast::clamp(v, float2(0.0), float2(1.0)) * RangeScale;
             }
-            uOutput.write(v.xxxx, uint2((int2((2 * y) + 0, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
-            uOutput.write(v.yyyy, uint2((int2((2 * y) + 1, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
+            uOutputs[comp].write(v.xxxx, uint2((int2((2 * y) + 0, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
+            uOutputs[comp].write(v.yyyy, uint2((int2((2 * y) + 1, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
         }
     }
 }
@@ -407,38 +408,14 @@ template<typename T, size_t Num>
 struct spvUnsafeArray
 {
     T elements[Num ? Num : 1];
-    
-    thread T& operator [] (size_t pos) thread
-    {
-        return elements[pos];
-    }
-    constexpr const thread T& operator [] (size_t pos) const thread
-    {
-        return elements[pos];
-    }
-    
-    device T& operator [] (size_t pos) device
-    {
-        return elements[pos];
-    }
-    constexpr const device T& operator [] (size_t pos) const device
-    {
-        return elements[pos];
-    }
-    
-    constexpr const constant T& operator [] (size_t pos) const constant
-    {
-        return elements[pos];
-    }
-    
-    threadgroup T& operator [] (size_t pos) threadgroup
-    {
-        return elements[pos];
-    }
-    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
-    {
-        return elements[pos];
-    }
+
+    thread T& operator [] (size_t pos) thread { return elements[pos]; }
+    constexpr const thread T& operator [] (size_t pos) const thread { return elements[pos]; }
+    device T& operator [] (size_t pos) device { return elements[pos]; }
+    constexpr const device T& operator [] (size_t pos) const device { return elements[pos]; }
+    constexpr const constant T& operator [] (size_t pos) const constant { return elements[pos]; }
+    threadgroup T& operator [] (size_t pos) threadgroup { return elements[pos]; }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup { return elements[pos]; }
 };
 
 struct Registers
@@ -447,339 +424,254 @@ struct Registers
     float2 inv_resolution;
 };
 
-constant bool DCShift_tmp [[function_constant(0)]];
-constant bool DCShift = is_function_constant_defined(DCShift_tmp) ? DCShift_tmp : false;
-constant float RangeScale_tmp [[function_constant(1)]];
-constant float RangeScale = is_function_constant_defined(RangeScale_tmp) ? RangeScale_tmp : 1.0;
-
 static inline __attribute__((always_inline))
-int2 unswizzle8x8(thread const uint& index)
+int2 unswizzle8x8(uint index)
 {
-    uint y = extract_bits(index, uint(0), uint(1));
-    uint x = extract_bits(index, uint(1), uint(2));
-    y |= (extract_bits(index, uint(3), uint(2)) << uint(1));
-    x |= (extract_bits(index, uint(5), uint(1)) << uint(2));
+    uint y = extract_bits(index, 0u, 1u);
+    uint x = extract_bits(index, 1u, 2u);
+    y |= (extract_bits(index, 3u, 2u) << 1u);
+    x |= (extract_bits(index, 5u, 1u) << 2u);
     return int2(int(x), int(y));
 }
 
 static inline __attribute__((always_inline))
-bool2 band(thread const bool2& a, thread const bool2& b)
+bool2 band(bool2 a, bool2 b)
 {
     return bool2(a.x && b.x, a.y && b.y);
 }
 
 static inline __attribute__((always_inline))
-float2 generate_mirror_uv(thread int2& coord, thread const bool& even_x, thread const bool& even_y, constant Registers& _152)
+float2 generate_mirror_uv(int2 coord, bool even_x, bool even_y, constant Registers& _152)
 {
-    bool2 param = bool2(even_x, even_y);
-    bool2 param_1 = coord < int2(0);
-    coord -= int2(band(param, param_1));
+    coord -= int2(band(bool2(even_x, even_y), coord < int2(0)));
     coord += int2(1);
-    bool2 param_2 = bool2(!even_x, !even_y);
-    bool2 param_3 = coord >= _152.resolution;
-    coord += int2(band(param_2, param_3));
+    coord += int2(band(bool2(!even_x, !even_y), coord >= _152.resolution));
     float2 uv = float2(coord) * _152.inv_resolution;
     return uv.yx;
 }
 
 static inline __attribute__((always_inline))
-void store_shared(thread const uint& y, thread const uint& x, thread const float2& v, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
+void store_shared(uint y, uint x, half2 v, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
 {
-    shared_block[y][x] = half2(v);
+    shared_block[y][x] = v;
 }
 
 static inline __attribute__((always_inline))
-void write_shared_4x4(thread const int2& coord, thread const float4& texels0, thread const float4& texels1, thread const float4& texels2, thread const float4& texels3, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
+void write_shared_4x4(int2 coord, half4 texels0, half4 texels1, half4 texels2, half4 texels3, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
 {
-    uint param = uint(coord.y + 0);
-    uint param_1 = uint((2 * coord.x) + 0);
-    float2 param_2 = float2(texels0.x, texels2.x);
-    store_shared(param, param_1, param_2, shared_block);
-    uint param_3 = uint(coord.y + 0);
-    uint param_4 = uint((2 * coord.x) + 1);
-    float2 param_5 = float2(texels1.x, texels3.x);
-    store_shared(param_3, param_4, param_5, shared_block);
-    uint param_6 = uint(coord.y + 0);
-    uint param_7 = uint((2 * coord.x) + 2);
-    float2 param_8 = float2(texels0.y, texels2.y);
-    store_shared(param_6, param_7, param_8, shared_block);
-    uint param_9 = uint(coord.y + 0);
-    uint param_10 = uint((2 * coord.x) + 3);
-    float2 param_11 = float2(texels1.y, texels3.y);
-    store_shared(param_9, param_10, param_11, shared_block);
-    uint param_12 = uint(coord.y + 1);
-    uint param_13 = uint((2 * coord.x) + 0);
-    float2 param_14 = float2(texels0.z, texels2.z);
-    store_shared(param_12, param_13, param_14, shared_block);
-    uint param_15 = uint(coord.y + 1);
-    uint param_16 = uint((2 * coord.x) + 1);
-    float2 param_17 = float2(texels1.z, texels3.z);
-    store_shared(param_15, param_16, param_17, shared_block);
-    uint param_18 = uint(coord.y + 1);
-    uint param_19 = uint((2 * coord.x) + 2);
-    float2 param_20 = float2(texels0.w, texels2.w);
-    store_shared(param_18, param_19, param_20, shared_block);
-    uint param_21 = uint(coord.y + 1);
-    uint param_22 = uint((2 * coord.x) + 3);
-    float2 param_23 = float2(texels1.w, texels3.w);
-    store_shared(param_21, param_22, param_23, shared_block);
+    store_shared(uint(coord.y + 0), uint((2 * coord.x) + 0), half2(texels0.x, texels2.x), shared_block);
+    store_shared(uint(coord.y + 0), uint((2 * coord.x) + 1), half2(texels1.x, texels3.x), shared_block);
+    store_shared(uint(coord.y + 0), uint((2 * coord.x) + 2), half2(texels0.y, texels2.y), shared_block);
+    store_shared(uint(coord.y + 0), uint((2 * coord.x) + 3), half2(texels1.y, texels3.y), shared_block);
+    store_shared(uint(coord.y + 1), uint((2 * coord.x) + 0), half2(texels0.z, texels2.z), shared_block);
+    store_shared(uint(coord.y + 1), uint((2 * coord.x) + 1), half2(texels1.z, texels3.z), shared_block);
+    store_shared(uint(coord.y + 1), uint((2 * coord.x) + 2), half2(texels0.w, texels2.w), shared_block);
+    store_shared(uint(coord.y + 1), uint((2 * coord.x) + 3), half2(texels1.w, texels3.w), shared_block);
 }
 
 static inline __attribute__((always_inline))
-void load_image_with_apron(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, constant Registers& _152, thread uint3& gl_WorkGroupID, thread uint& local_index, texture2d_array<float> uTexture, sampler uTextureSmplr)
+void gather_4bands_and_write(
+    int2 shared_coord,
+    int2 tex_coord,
+    bool interior,
+    constant Registers& _152,
+    texture2d_array<half> uTexture,
+    sampler uTextureSmplr,
+    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
+{
+    half4 texels0, texels1, texels2, texels3;
+    if (interior)
+    {
+        float2 uv = (float2(tex_coord + int2(1)) * _152.inv_resolution).yx;
+        texels0 = uTexture.gather(uTextureSmplr, uv, 0u, int2(0), component::x).wxzy;
+        texels1 = uTexture.gather(uTextureSmplr, uv, 2u, int2(0), component::x).wxzy;
+        texels2 = uTexture.gather(uTextureSmplr, uv, 1u, int2(0), component::x).wxzy;
+        texels3 = uTexture.gather(uTextureSmplr, uv, 3u, int2(0), component::x).wxzy;
+    }
+    else
+    {
+        texels0 = uTexture.gather(uTextureSmplr, generate_mirror_uv(tex_coord, true,  true,  _152), 0u, int2(0), component::x).wxzy;
+        texels1 = uTexture.gather(uTextureSmplr, generate_mirror_uv(tex_coord, false, true,  _152), 2u, int2(0), component::x).wxzy;
+        texels2 = uTexture.gather(uTextureSmplr, generate_mirror_uv(tex_coord, true,  false, _152), 1u, int2(0), component::x).wxzy;
+        texels3 = uTexture.gather(uTextureSmplr, generate_mirror_uv(tex_coord, false, false, _152), 3u, int2(0), component::x).wxzy;
+    }
+    write_shared_4x4(shared_coord, texels0, texels1, texels2, texels3, shared_block);
+}
+
+static inline __attribute__((always_inline))
+void load_image_with_apron(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, constant Registers& _152, uint3 gl_WorkGroupID, uint local_index, texture2d_array<half> uTexture, sampler uTextureSmplr)
 {
     int2 base_coord = (int2(gl_WorkGroupID.xy) * int2(16)) - int2(2);
-    uint param = local_index;
-    int2 local_coord0 = int2(2) * unswizzle8x8(param);
-    int2 coord0 = base_coord + local_coord0;
-    int2 param_1 = coord0;
-    bool param_2 = true;
-    bool param_3 = true;
-    float2 _357 = generate_mirror_uv(param_1, param_2, param_3, _152);
-    float3 _362 = float3(_357, 0.0);
-    float4 texels0 = uTexture.gather(uTextureSmplr, _362.xy, uint(rint(_362.z)), int2(0), component::x).wxzy;
-    int2 param_4 = coord0;
-    bool param_5 = false;
-    bool param_6 = true;
-    float2 _372 = generate_mirror_uv(param_4, param_5, param_6, _152);
-    float3 _376 = float3(_372, 2.0);
-    float4 texels1 = uTexture.gather(uTextureSmplr, _376.xy, uint(rint(_376.z)), int2(0), component::x).wxzy;
-    int2 param_7 = coord0;
-    bool param_8 = true;
-    bool param_9 = false;
-    float2 _385 = generate_mirror_uv(param_7, param_8, param_9, _152);
-    float3 _389 = float3(_385, 1.0);
-    float4 texels2 = uTexture.gather(uTextureSmplr, _389.xy, uint(rint(_389.z)), int2(0), component::x).wxzy;
-    int2 param_10 = coord0;
-    bool param_11 = false;
-    bool param_12 = false;
-    float2 _398 = generate_mirror_uv(param_10, param_11, param_12, _152);
-    float3 _402 = float3(_398, 3.0);
-    float4 texels3 = uTexture.gather(uTextureSmplr, _402.xy, uint(rint(_402.z)), int2(0), component::x).wxzy;
-    int2 param_13 = local_coord0;
-    float4 param_14 = texels0;
-    float4 param_15 = texels1;
-    float4 param_16 = texels2;
-    float4 param_17 = texels3;
-    write_shared_4x4(param_13, param_14, param_15, param_16, param_17, shared_block);
-    int2 local_coord_horiz = int2(int(16u + (2u * (local_index % 2u))), int(2u * (local_index / 2u)));
-    if (local_coord_horiz.y < 20)
+    bool interior = (base_coord.x >= 0) && (base_coord.y >= 0) &&
+                    ((base_coord.x + 19) < _152.resolution.x) &&
+                    ((base_coord.y + 19) < _152.resolution.y);
+
+    int2 local_coord0 = int2(2) * unswizzle8x8(local_index);
+    gather_4bands_and_write(local_coord0, base_coord + local_coord0, interior, _152, uTexture, uTextureSmplr, shared_block);
+
+    if (local_index < 20u)
     {
-        int2 param_18 = base_coord + local_coord_horiz;
-        bool param_19 = true;
-        bool param_20 = true;
-        float2 _441 = generate_mirror_uv(param_18, param_19, param_20, _152);
-        float3 _444 = float3(_441, 0.0);
-        texels0 = uTexture.gather(uTextureSmplr, _444.xy, uint(rint(_444.z)), int2(0), component::x).wxzy;
-        int2 param_21 = base_coord + local_coord_horiz;
-        bool param_22 = false;
-        bool param_23 = true;
-        float2 _454 = generate_mirror_uv(param_21, param_22, param_23, _152);
-        float3 _457 = float3(_454, 2.0);
-        texels1 = uTexture.gather(uTextureSmplr, _457.xy, uint(rint(_457.z)), int2(0), component::x).wxzy;
-        int2 param_24 = base_coord + local_coord_horiz;
-        bool param_25 = true;
-        bool param_26 = false;
-        float2 _467 = generate_mirror_uv(param_24, param_25, param_26, _152);
-        float3 _470 = float3(_467, 1.0);
-        texels2 = uTexture.gather(uTextureSmplr, _470.xy, uint(rint(_470.z)), int2(0), component::x).wxzy;
-        int2 param_27 = base_coord + local_coord_horiz;
-        bool param_28 = false;
-        bool param_29 = false;
-        float2 _480 = generate_mirror_uv(param_27, param_28, param_29, _152);
-        float3 _483 = float3(_480, 3.0);
-        texels3 = uTexture.gather(uTextureSmplr, _483.xy, uint(rint(_483.z)), int2(0), component::x).wxzy;
-        int2 param_30 = local_coord_horiz;
-        float4 param_31 = texels0;
-        float4 param_32 = texels1;
-        float4 param_33 = texels2;
-        float4 param_34 = texels3;
-        write_shared_4x4(param_30, param_31, param_32, param_33, param_34, shared_block);
+        int2 local_coord_horiz = int2(int(16u + (2u * (local_index & 1u))), int(2u * (local_index >> 1u)));
+        gather_4bands_and_write(local_coord_horiz, base_coord + local_coord_horiz, interior, _152, uTexture, uTextureSmplr, shared_block);
     }
-    int2 local_coord_vert = local_coord_horiz.yx;
-    if (local_coord_vert.x < 16)
+    else if (local_index >= 32u && local_index < 48u)
     {
-        int2 param_35 = base_coord + local_coord_vert;
-        bool param_36 = true;
-        bool param_37 = true;
-        float2 _512 = generate_mirror_uv(param_35, param_36, param_37, _152);
-        float3 _515 = float3(_512, 0.0);
-        texels0 = uTexture.gather(uTextureSmplr, _515.xy, uint(rint(_515.z)), int2(0), component::x).wxzy;
-        int2 param_38 = base_coord + local_coord_vert;
-        bool param_39 = false;
-        bool param_40 = true;
-        float2 _525 = generate_mirror_uv(param_38, param_39, param_40, _152);
-        float3 _528 = float3(_525, 2.0);
-        texels1 = uTexture.gather(uTextureSmplr, _528.xy, uint(rint(_528.z)), int2(0), component::x).wxzy;
-        int2 param_41 = base_coord + local_coord_vert;
-        bool param_42 = true;
-        bool param_43 = false;
-        float2 _538 = generate_mirror_uv(param_41, param_42, param_43, _152);
-        float3 _541 = float3(_538, 1.0);
-        texels2 = uTexture.gather(uTextureSmplr, _541.xy, uint(rint(_541.z)), int2(0), component::x).wxzy;
-        int2 param_44 = base_coord + local_coord_vert;
-        bool param_45 = false;
-        bool param_46 = false;
-        float2 _551 = generate_mirror_uv(param_44, param_45, param_46, _152);
-        float3 _554 = float3(_551, 3.0);
-        texels3 = uTexture.gather(uTextureSmplr, _554.xy, uint(rint(_554.z)), int2(0), component::x).wxzy;
-        int2 param_47 = local_coord_vert;
-        float4 param_48 = texels0;
-        float4 param_49 = texels1;
-        float4 param_50 = texels2;
-        float4 param_51 = texels3;
-        write_shared_4x4(param_47, param_48, param_49, param_50, param_51, shared_block);
+        uint vert_idx = local_index - 32u;
+        int2 local_coord_vert = int2(int(2u * (vert_idx >> 1u)), int(16u + (2u * (vert_idx & 1u))));
+        gather_4bands_and_write(local_coord_vert, base_coord + local_coord_vert, interior, _152, uTexture, uTextureSmplr, shared_block);
     }
+    // Barrier #1: apron loads -> horizontal lifts
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 static inline __attribute__((always_inline))
-float2 load_shared(thread const uint& y, thread const uint& x, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
+float2 load_shared(uint y, uint x, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
 {
     return float2(shared_block[y][x]);
 }
 
 static inline __attribute__((always_inline))
-void inverse_transform8x2(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, thread uint& local_index)
+void horizontal_inverse_transform(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, uint local_index)
 {
-    int2 local_coord = int2(int(8u * (local_index % 4u)), int(local_index / 4u));
+    int2 local_coord8 = int2(int(8u * (local_index & 3u)), int(local_index >> 2u));
+    spvUnsafeArray<float2, 16> values8;
+    for (int i = 0; i < 16; i += 2)
+    {
+        float2 v0 = load_shared(uint(local_coord8.y), uint((local_coord8.x + i) + 0), shared_block);
+        float2 v1 = load_shared(uint(local_coord8.y), uint((local_coord8.x + i) + 1), shared_block);
+        values8[i + 0] = v0 * 1.23017406463623046875f;
+        values8[i + 1] = v1 * 0.812893092632293701171875f;
+    }
+    for (int i = 2; i < 15; i += 2)
+        values8[i] -= ((values8[i - 1] + values8[i + 1]) * 0.4435068666934967041015625f);
+    for (int i = 3; i < 14; i += 2)
+        values8[i] -= ((values8[i - 1] + values8[i + 1]) * 0.88291108608245849609375f);
+    for (int i = 4; i < 13; i += 2)
+        values8[i] -= ((values8[i - 1] + values8[i + 1]) * (-0.052980117499828338623046875f));
+    for (int i = 5; i < 12; i += 2)
+        values8[i] -= ((values8[i - 1] + values8[i + 1]) * (-1.58613431453704833984375f));
+
+    // Hoisted 64-thread 2x2 horizontal apron transform (rows 16..19), sharing the single WAR barrier.
+    int2 local_coord2 = int2(int(2u * (local_index & 15u)), int(16u + (local_index >> 4u)));
+    spvUnsafeArray<float2, 10> values2;
+    for (int i = 1; i < 9; i += 2)
+    {
+        float2 v1 = load_shared(uint(local_coord2.y), uint(local_coord2.x + i), shared_block);
+        float2 v2 = load_shared(uint(local_coord2.y), uint(local_coord2.x + i + 1), shared_block);
+        values2[i]     = v1 * 0.812893092632293701171875f;
+        values2[i + 1] = v2 * 1.23017406463623046875f;
+    }
+    values2[9] = load_shared(uint(local_coord2.y), uint(local_coord2.x + 9), shared_block) * 0.812893092632293701171875f;
+
+    for (int i = 2; i < 9; i += 2)
+        values2[i] -= ((values2[i - 1] + values2[i + 1]) * 0.4435068666934967041015625f);
+    for (int i = 3; i < 8; i += 2)
+        values2[i] -= ((values2[i - 1] + values2[i + 1]) * 0.88291108608245849609375f);
+    for (int i = 4; i < 7; i += 2)
+        values2[i] -= ((values2[i - 1] + values2[i + 1]) * (-0.052980117499828338623046875f));
+    values2[5] -= ((values2[4] + values2[6]) * (-1.58613431453704833984375f));
+
+    // Barrier #2: single horizontal WAR barrier before storing transposed columns 0..39
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = 2; i < 6; i++)
+    {
+        float2 a = values8[(2 * i) + 0];
+        float2 b = values8[(2 * i) + 1];
+        int y_coord = (local_coord8.x >> 1) + (i - 2);
+        store_shared(uint(y_coord), uint((2 * local_coord8.y) + 0), half2(float2(a.x, b.x)), shared_block);
+        store_shared(uint(y_coord), uint((2 * local_coord8.y) + 1), half2(float2(a.y, b.y)), shared_block);
+    }
+
+    {
+        float2 a = values2[4];
+        float2 b = values2[5];
+        int y_coord = local_coord2.x >> 1;
+        store_shared(uint(y_coord), uint((2 * local_coord2.y) + 0), half2(float2(a.x, b.x)), shared_block);
+        store_shared(uint(y_coord), uint((2 * local_coord2.y) + 1), half2(float2(a.y, b.y)), shared_block);
+    }
+
+    // Barrier #3: horizontal RAW barrier before vertical lifts
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template<typename OutputT, bool DCShift>
+static inline __attribute__((always_inline))
+void inverse_transform8x2_write_output(
+    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block,
+    uint3 gl_WorkGroupID,
+    uint local_index,
+    texture2d<OutputT, access::write> uOutput)
+{
+    int2 local_coord = int2(int(8u * (local_index & 3u)), int(local_index >> 2u));
     spvUnsafeArray<float2, 16> values;
     for (int i = 0; i < 16; i += 2)
     {
-        uint param = uint(local_coord.y);
-        uint param_1 = uint((local_coord.x + i) + 0);
-        float2 v0 = load_shared(param, param_1, shared_block);
-        uint param_2 = uint(local_coord.y);
-        uint param_3 = uint((local_coord.x + i) + 1);
-        float2 v1 = load_shared(param_2, param_3, shared_block);
-        values[i + 0] = v0 * 1.23017406463623046875;
-        values[i + 1] = v1 * 0.812893092632293701171875;
+        float2 v0 = load_shared(uint(local_coord.y), uint((local_coord.x + i) + 0), shared_block);
+        float2 v1 = load_shared(uint(local_coord.y), uint((local_coord.x + i) + 1), shared_block);
+        values[i + 0] = v0 * 1.23017406463623046875f;
+        values[i + 1] = v1 * 0.812893092632293701171875f;
     }
-    for (int i_1 = 2; i_1 < 15; i_1 += 2)
+    for (int i = 2; i < 15; i += 2)
+        values[i] -= ((values[i - 1] + values[i + 1]) * 0.4435068666934967041015625f);
+    for (int i = 3; i < 14; i += 2)
+        values[i] -= ((values[i - 1] + values[i + 1]) * 0.88291108608245849609375f);
+    for (int i = 4; i < 13; i += 2)
+        values[i] -= ((values[i - 1] + values[i + 1]) * (-0.052980117499828338623046875f));
+    for (int i = 5; i < 12; i += 2)
+        values[i] -= ((values[i - 1] + values[i + 1]) * (-1.58613431453704833984375f));
+
+    int2 base_out = int2(32) * int2(gl_WorkGroupID.yx);
+    uint out_y0 = uint(base_out.y + (2 * local_coord.y) + 0);
+    uint out_y1 = uint(base_out.y + (2 * local_coord.y) + 1);
+    int base_out_x = base_out.x + local_coord.x;
+
+    for (int i = 2; i < 6; i++)
     {
-        values[i_1] -= ((values[i_1 - 1] + values[i_1 + 1]) * 0.4435068666934967041015625);
-    }
-    for (int i_2 = 3; i_2 < 14; i_2 += 2)
-    {
-        values[i_2] -= ((values[i_2 - 1] + values[i_2 + 1]) * 0.88291108608245849609375);
-    }
-    for (int i_3 = 4; i_3 < 13; i_3 += 2)
-    {
-        values[i_3] -= ((values[i_3 - 1] + values[i_3 + 1]) * (-0.052980117499828338623046875));
-    }
-    for (int i_4 = 5; i_4 < 12; i_4 += 2)
-    {
-        values[i_4] -= ((values[i_4 - 1] + values[i_4 + 1]) * (-1.58613431453704833984375));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i_5 = 2; i_5 < 6; i_5++)
-    {
-        float2 a = values[(2 * i_5) + 0];
-        float2 b = values[(2 * i_5) + 1];
-        float2 t0 = float2(a.x, b.x);
-        float2 t1 = float2(a.y, b.y);
-        int y_coord = (local_coord.x >> 1) + (i_5 - 2);
-        uint param_4 = uint(y_coord);
-        uint param_5 = uint((2 * local_coord.y) + 0);
-        float2 param_6 = t0;
-        store_shared(param_4, param_5, param_6, shared_block);
-        uint param_7 = uint(y_coord);
-        uint param_8 = uint((2 * local_coord.y) + 1);
-        float2 param_9 = t1;
-        store_shared(param_7, param_8, param_9, shared_block);
+        float2 a = values[(2 * i) + 0];
+        float2 b = values[(2 * i) + 1];
+        if (DCShift)
+        {
+            a += float2(0.5f);
+            b += float2(0.5f);
+        }
+        uint x0 = uint(base_out_x + (2 * (i - 2)) + 0);
+        uint x1 = uint(base_out_x + (2 * (i - 2)) + 1);
+        uOutput.write(vec<OutputT, 4>(OutputT(a.x)), uint2(x0, out_y0));
+        uOutput.write(vec<OutputT, 4>(OutputT(b.x)), uint2(x1, out_y0));
+        uOutput.write(vec<OutputT, 4>(OutputT(a.y)), uint2(x0, out_y1));
+        uOutput.write(vec<OutputT, 4>(OutputT(b.y)), uint2(x1, out_y1));
     }
 }
 
-static inline __attribute__((always_inline))
-void inverse_transform4x2(thread const bool& active_lane, thread const int& y_offset, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, thread uint& local_index)
-{
-    int2 local_coord = int2(int(4u * (local_index % 8u)), int((local_index / 8u) + uint(y_offset)));
-    spvUnsafeArray<float2, 12> values;
-    if (active_lane)
-    {
-        for (int i = 0; i < 12; i += 2)
-        {
-            uint param = uint(local_coord.y);
-            uint param_1 = uint((local_coord.x + i) + 0);
-            float2 v0 = load_shared(param, param_1, shared_block);
-            uint param_2 = uint(local_coord.y);
-            uint param_3 = uint((local_coord.x + i) + 1);
-            float2 v1 = load_shared(param_2, param_3, shared_block);
-            values[i + 0] = v0 * 1.23017406463623046875;
-            values[i + 1] = v1 * 0.812893092632293701171875;
-        }
-        for (int i_1 = 2; i_1 < 11; i_1 += 2)
-        {
-            values[i_1] -= ((values[i_1 - 1] + values[i_1 + 1]) * 0.4435068666934967041015625);
-        }
-        for (int i_2 = 3; i_2 < 10; i_2 += 2)
-        {
-            values[i_2] -= ((values[i_2 - 1] + values[i_2 + 1]) * 0.88291108608245849609375);
-        }
-        for (int i_3 = 4; i_3 < 9; i_3 += 2)
-        {
-            values[i_3] -= ((values[i_3 - 1] + values[i_3 + 1]) * (-0.052980117499828338623046875));
-        }
-        for (int i_4 = 5; i_4 < 8; i_4 += 2)
-        {
-            values[i_4] -= ((values[i_4 - 1] + values[i_4 + 1]) * (-1.58613431453704833984375));
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (active_lane)
-    {
-        for (int i_5 = 2; i_5 < 4; i_5++)
-        {
-            float2 a = values[(2 * i_5) + 0];
-            float2 b = values[(2 * i_5) + 1];
-            float2 t0 = float2(a.x, b.x);
-            float2 t1 = float2(a.y, b.y);
-            int y_coord = (local_coord.x >> 1) + (i_5 - 2);
-            uint param_4 = uint(y_coord);
-            uint param_5 = uint((2 * local_coord.y) + 0);
-            float2 param_6 = t0;
-            store_shared(param_4, param_5, param_6, shared_block);
-            uint param_7 = uint(y_coord);
-            uint param_8 = uint((2 * local_coord.y) + 1);
-            float2 param_9 = t1;
-            store_shared(param_7, param_8, param_9, shared_block);
-        }
-    }
-}
-
-kernel void pyrowave_idwt(constant Registers& _152 [[buffer(0)]], texture2d_array<float> uTexture [[texture(0)]], texture2d<float, access::write> uOutput [[texture(1)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
+kernel void pyrowave_idwt(
+    constant Registers& _152 [[buffer(0)]],
+    array<texture2d_array<half>, 3> uTextures [[texture(0)]],
+    array<texture2d<half, access::write>, 3> uOutputs [[texture(3)]],
+    sampler uTextureSmplr [[sampler(0)]],
+    uint3 gl_WorkGroupID [[threadgroup_position_in_grid]],
+    uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
 {
     threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20> shared_block;
-    uint local_index = gl_LocalInvocationIndex;
-    load_image_with_apron(shared_block, _152, gl_WorkGroupID, local_index, uTexture, uTextureSmplr);
-    inverse_transform8x2(shared_block, local_index);
-    bool param = local_index < 32u;
-    int param_1 = 16;
-    inverse_transform4x2(param, param_1, shared_block, local_index);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    inverse_transform8x2(shared_block, local_index);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint param_2 = local_index;
-    int2 local_coord = unswizzle8x8(param_2);
-    for (int y = local_coord.y; y < 16; y += 8)
-    {
-        for (int x = local_coord.x; x < 32; x += 8)
-        {
-            uint param_3 = uint(y);
-            uint param_4 = uint(x);
-            float2 v = load_shared(param_3, param_4, shared_block);
-            if (DCShift)
-            {
-                v += float2(0.5);
-            }
-            if (RangeScale != 1.0)
-            {
-                v = fast::clamp(v, float2(0.0), float2(1.0)) * RangeScale;
-            }
-            uOutput.write(v.xxxx, uint2((int2((2 * y) + 0, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
-            uOutput.write(v.yyyy, uint2((int2((2 * y) + 1, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
-        }
-    }
+    uint comp = gl_WorkGroupID.z;
+    load_image_with_apron(shared_block, _152, gl_WorkGroupID, gl_LocalInvocationIndex, uTextures[comp], uTextureSmplr);
+    horizontal_inverse_transform(shared_block, gl_LocalInvocationIndex);
+    inverse_transform8x2_write_output<half, false>(shared_block, gl_WorkGroupID, gl_LocalInvocationIndex, uOutputs[comp]);
+}
+
+kernel void pyrowave_idwt_output(
+    constant Registers& _152 [[buffer(0)]],
+    array<texture2d_array<half>, 3> uTextures [[texture(0)]],
+    array<texture2d<float, access::write>, 3> uOutputs [[texture(3)]],
+    sampler uTextureSmplr [[sampler(0)]],
+    uint3 gl_WorkGroupID [[threadgroup_position_in_grid]],
+    uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
+{
+    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20> shared_block;
+    uint comp = gl_WorkGroupID.z;
+    load_image_with_apron(shared_block, _152, gl_WorkGroupID, gl_LocalInvocationIndex, uTextures[comp], uTextureSmplr);
+    horizontal_inverse_transform(shared_block, gl_LocalInvocationIndex);
+    inverse_transform8x2_write_output<float, true>(shared_block, gl_WorkGroupID, gl_LocalInvocationIndex, uOutputs[comp]);
 }
 
 )PYROWAVE_MSL";
@@ -1138,11 +1030,12 @@ void inverse_transform4x2(thread const bool& active_lane, thread const int& y_of
     }
 }
 
-kernel void pyrowave_idwt(constant Registers& _150 [[buffer(0)]], texture2d_array<float> uTexture [[texture(0)]], texture2d<float, access::write> uOutput [[texture(1)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
+kernel void pyrowave_idwt(constant Registers& _150 [[buffer(0)]], array<texture2d_array<float>, 3> uTextures [[texture(0)]], array<texture2d<float, access::write>, 3> uOutputs [[texture(3)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
 {
     threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20> shared_block;
     uint local_index = gl_LocalInvocationIndex;
-    load_image_with_apron(shared_block, _150, gl_WorkGroupID, local_index, uTexture, uTextureSmplr);
+    uint comp = gl_WorkGroupID.z;
+    load_image_with_apron(shared_block, _150, gl_WorkGroupID, local_index, uTextures[comp], uTextureSmplr);
     inverse_transform8x2(shared_block, local_index);
     bool param = local_index < 32u;
     int param_1 = 16;
@@ -1167,8 +1060,8 @@ kernel void pyrowave_idwt(constant Registers& _150 [[buffer(0)]], texture2d_arra
             {
                 v = clamp(v, half2(half(0.0)), half2(half(1.0))) * _1117;
             }
-            uOutput.write(float4(v.xxxx), uint2((int2((2 * y) + 0, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
-            uOutput.write(float4(v.yyyy), uint2((int2((2 * y) + 1, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
+            uOutputs[comp].write(float4(v.xxxx), uint2((int2((2 * y) + 0, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
+            uOutputs[comp].write(float4(v.yyyy), uint2((int2((2 * y) + 1, x) + (int2(32) * int2(gl_WorkGroupID.yx)))));
         }
     }
 }
@@ -1184,62 +1077,6 @@ static const char wavelet_dequant_msl_source[] = R"PYROWAVE_MSL(
 
 using namespace metal;
 
-template<typename T, size_t Num>
-struct spvUnsafeArray
-{
-    T elements[Num ? Num : 1];
-    
-    thread T& operator [] (size_t pos) thread
-    {
-        return elements[pos];
-    }
-    constexpr const thread T& operator [] (size_t pos) const thread
-    {
-        return elements[pos];
-    }
-    
-    device T& operator [] (size_t pos) device
-    {
-        return elements[pos];
-    }
-    constexpr const device T& operator [] (size_t pos) const device
-    {
-        return elements[pos];
-    }
-    
-    constexpr const constant T& operator [] (size_t pos) const constant
-    {
-        return elements[pos];
-    }
-    
-    threadgroup T& operator [] (size_t pos) threadgroup
-    {
-        return elements[pos];
-    }
-    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
-    {
-        return elements[pos];
-    }
-};
-
-template<typename T>
-inline T spvSubgroupShuffleUp(T value, ushort delta)
-{
-    return simd_shuffle_up(value, delta);
-}
-
-template<>
-inline bool spvSubgroupShuffleUp(bool value, ushort delta)
-{
-    return !!simd_shuffle_up((ushort)value, delta);
-}
-
-template<uint N>
-inline vec<bool, N> spvSubgroupShuffleUp(vec<bool, N> value, ushort delta)
-{
-    return (vec<bool, N>)simd_shuffle_up((vec<ushort, N>)value, delta);
-}
-
 struct Payloads8
 {
     uchar data[1];
@@ -1248,9 +1085,16 @@ struct Payloads8
 struct Registers
 {
     int2 resolution;
-    int output_layer;
+    uint band_desc_offset;
+    uint force_zero_clear;
+};
+
+struct DequantBandDesc
+{
     int block_offset_32x32;
     int block_stride_32x32;
+    uint component;
+    uint output_layer;
 };
 
 struct PayloadOffsets
@@ -1268,167 +1112,170 @@ struct Payloads16
     ushort data[1];
 };
 
-constant spvUnsafeArray<int, 8> _143 = spvUnsafeArray<int, 8>({ 0, 0, 0, 0, 0, 0, 0, 0 });
-
 static inline __attribute__((always_inline))
-int2 unswizzle8x8(thread const uint& index)
+int2 unswizzle8x8(uint index)
 {
-    uint y = extract_bits(index, uint(0), uint(1));
-    uint x = extract_bits(index, uint(1), uint(2));
-    y |= (extract_bits(index, uint(3), uint(2)) << uint(1));
-    x |= (extract_bits(index, uint(5), uint(1)) << uint(2));
+    uint y = extract_bits(index, 0u, 1u);
+    uint x = extract_bits(index, 1u, 2u);
+    y |= (extract_bits(index, 3u, 2u) << 1u);
+    x |= (extract_bits(index, 5u, 1u) << 2u);
     return int2(int(x), int(y));
 }
 
 static inline __attribute__((always_inline))
-float2x4 decode_payload(thread const uint& code_word, thread const uint& q_bits, thread const uint& offset, thread const uint& block_index, const device Payloads8& payload_data_u8)
+void decode_payload(
+    uint code_word,
+    uint q_bits,
+    uint offset,
+    uint block_index,
+    const device Payloads8& payload_data_u8,
+    thread float4& out_even,
+    thread float4& out_odd,
+    thread uint& out_sig_mask)
 {
-    bool empty_block = code_word == 0u;
-    if (empty_block)
+    if (code_word == 0u)
     {
-        return float2x4(float4(0.0), float4(0.0));
+        out_even = float4(0.0f);
+        out_odd = float4(0.0f);
+        out_sig_mask = 0u;
+        return;
     }
-    int bit_offset = 2 * int(block_index);
-    uint lsbs = code_word & 21845u;
-    uint msbs = code_word & 43690u;
-    uint msbs_shift = msbs >> uint(1);
-    msbs |= msbs_shift;
-    uint byte_offset = (uint(int(popcount(extract_bits(lsbs, uint(0), uint(bit_offset)))) + int(popcount(extract_bits(msbs, uint(0), uint(bit_offset))))) + (q_bits * block_index)) + offset;
-    uint payload = uint(payload_data_u8.data[byte_offset]);
-    uint local_control_word = extract_bits(code_word, uint(bit_offset), uint(2));
-    spvUnsafeArray<int, 8> decoded_abs = spvUnsafeArray<int, 8>({ 0, 0, 0, 0, 0, 0, 0, 0 });
+
+    uint bit_offset = 2u * block_index;
+    uint low_mask = (1u << bit_offset) - 1u;
+    uint lsbs = code_word & 0x5555u;
+    uint msbs = code_word & 0xaaaau;
+    msbs |= (msbs >> 1u);
+    uint byte_offset = uint(popcount(lsbs & low_mask) + popcount(msbs & low_mask)) + (q_bits * block_index) + offset;
+    uint local_control_word = extract_bits(code_word, bit_offset, 2u);
     int plane_iterations = int(q_bits + local_control_word);
-    int _151 = plane_iterations - 1;
-    for (int q = _151; q >= 0; q--)
+    if (plane_iterations <= 0)
     {
-        for (int b = 0; b < 8; b++)
-        {
-            int decoded = int(extract_bits(payload, uint(b), uint(1)));
-            decoded_abs[b] = insert_bits(decoded_abs[b], decoded, uint(q), uint(1));
-        }
-        byte_offset++;
-        payload = uint(payload_data_u8.data[byte_offset]);
+        out_even = float4(0.0f);
+        out_odd = float4(0.0f);
+        out_sig_mask = 0u;
+        return;
     }
-    float2x4 m;
-    for (int i = 0; i < 4; i++)
+
+    uint4 even = uint4(0u);
+    uint4 odd = uint4(0u);
+    uint sig_mask = 0u;
+
+    for (int q = 0; q < plane_iterations; q++)
     {
-        for (int j = 0; j < 2; j++)
-        {
-            float v = float(decoded_abs[(i * 2) + j]);
-            if (v != 0.0)
-            {
-                v += 0.5;
-            }
-            m[j][i] = v;
-        }
+        uint payload = uint(payload_data_u8.data[byte_offset++]);
+        sig_mask |= payload;
+        even = (even << 1u) | ((uint4(payload) >> uint4(0u, 2u, 4u, 6u)) & 1u);
+        odd  = (odd  << 1u) | ((uint4(payload) >> uint4(1u, 3u, 5u, 7u)) & 1u);
     }
-    return m;
+
+    out_even = float4(even) + select(float4(0.0f), float4(0.5f), even != 0u);
+    out_odd  = float4(odd)  + select(float4(0.0f), float4(0.5f), odd  != 0u);
+    out_sig_mask = sig_mask;
 }
 
 static inline __attribute__((always_inline))
-float decode_quant(thread const uint& quant_code)
+float decode_quant(uint quant_code)
 {
-    int e = 4 - int(quant_code >> uint(3));
+    int e = 4 - int(quant_code >> 3u);
     int m = int(quant_code) & 7;
-    float inv_quant = 1.1920928955078125e-07 * float((8 + m) * (1 << (20 + e)));
-    return inv_quant;
+    return 1.1920928955078125e-07f * float((8 + m) * (1 << (20 + e)));
 }
 
 static inline __attribute__((always_inline))
-float decode_quant_scale(thread const uint& code)
+float decode_quant_scale(uint code)
 {
-    return (float(code) / 8.0) + 0.25;
+    return (float(code) / 8.0f) + 0.25f;
 }
 
-static inline __attribute__((always_inline))
-uint scan_subgroups(thread uint& v, thread uint& gl_NumSubgroups, thread uint& gl_SubgroupInvocationID)
-{
-    for (uint i = 1u; i < gl_NumSubgroups; i *= 2u)
-    {
-        uint up = spvSubgroupShuffleUp(v, i);
-        v += ((gl_SubgroupInvocationID >= i) ? up : 0u);
-    }
-    return v;
-}
-
-static inline __attribute__((always_inline))
-void scan_subgroups_fallback(thread const uint& local_index, thread uint& gl_NumSubgroups, threadgroup spvUnsafeArray<uint, 32>& shared_sign_scan)
-{
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    bool active_lane = local_index < gl_NumSubgroups;
-    uint v = 0u;
-    if (active_lane)
-    {
-        v = shared_sign_scan[local_index];
-    }
-    for (uint i = 1u; i < gl_NumSubgroups; i *= 2u)
-    {
-        uint up = 0u;
-        bool do_work = (local_index >= i) && active_lane;
-        if (do_work)
-        {
-            up = shared_sign_scan[local_index - i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (do_work)
-        {
-            v += up;
-            shared_sign_scan[local_index] = v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
-kernel void pyrowave_wavelet_dequant(const device void* spvBufferAliasSet0Binding2 [[buffer(0)]], constant Registers& registers [[buffer(1)]], const device PayloadOffsets& payload_offsets [[buffer(2)]], texture2d_array<float, access::write> uDequantImg [[texture(0)]], uint gl_NumSubgroups [[simdgroups_per_threadgroup]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+kernel void pyrowave_wavelet_dequant(
+    const device void* spvBufferAliasSet0Binding2 [[buffer(0)]],
+    constant Registers& registers [[buffer(1)]],
+    const device PayloadOffsets& payload_offsets [[buffer(2)]],
+    device uchar* zero_state [[buffer(3)]],
+    const device DequantBandDesc* band_descs [[buffer(4)]],
+    array<texture2d_array<DEQUANT_OUT_T, access::write>, 3> uDequantImg [[texture(0)]],
+    uint local_index [[thread_index_in_threadgroup]],
+    uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]],
+    uint gl_SubgroupID [[simdgroup_index_in_threadgroup]],
+    uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
     const device auto& payload_data_u8 = *(const device Payloads8*)spvBufferAliasSet0Binding2;
     const device auto& payload_data_u32 = *(const device Payloads*)spvBufferAliasSet0Binding2;
     const device auto& payload_data_u16 = *(const device Payloads16*)spvBufferAliasSet0Binding2;
-    threadgroup spvUnsafeArray<uint, 32> shared_sign_scan;
-    threadgroup uint shared_sign_offset;
-    threadgroup spvUnsafeArray<uint, 16> shared_plane_byte_offsets;
-    uint local_index = (gl_SubgroupID * gl_SubgroupSize) + gl_SubgroupInvocationID;
-    int block_index_32x32 = int((uint(registers.block_offset_32x32) + (gl_WorkGroupID.y * uint(registers.block_stride_32x32))) + gl_WorkGroupID.x);
-    uint block_local_index = extract_bits(local_index, uint(0), uint(3));
-    uint block_x = extract_bits(local_index, uint(3), uint(2));
-    uint block_y = extract_bits(local_index, uint(5), uint(2));
+
+    const device DequantBandDesc& desc = band_descs[registers.band_desc_offset + gl_WorkGroupID.z];
+    uint comp = desc.component;
+    uint output_layer = desc.output_layer;
+    int block_index_32x32 = int(uint(desc.block_offset_32x32) + (gl_WorkGroupID.y * uint(desc.block_stride_32x32)) + gl_WorkGroupID.x);
+
+    uint block_local_index = extract_bits(local_index, 0u, 3u);
+    uint block_x = extract_bits(local_index, 3u, 2u);
+    uint block_y = extract_bits(local_index, 5u, 2u);
     uint linear_block = (block_y * 4u) + block_x;
-    uint param = block_local_index << uint(3);
-    int2 local_coord = unswizzle8x8(param);
-    int2 coord = int2(gl_WorkGroupID.xy) * int2(32);
-    coord += (int2(8) * int2(int(block_x), int(block_y)));
-    coord += local_coord;
+    int2 local_coord = unswizzle8x8(block_local_index << 3u);
+    int2 coord = (int2(gl_WorkGroupID.xy) * 32) + (8 * int2(int(block_x), int(block_y))) + local_coord;
+
+    threadgroup bool shared_skip_zero;
     uint offset_u32 = payload_offsets.data[block_index_32x32];
-    if (offset_u32 == 4294967295u)
+    if (offset_u32 == 0xFFFFFFFFu)
     {
+        if (local_index == 0u)
+        {
+            bool already_zero = (registers.force_zero_clear == 0u) && (zero_state[block_index_32x32] != 0);
+            shared_skip_zero = already_zero;
+            if (!already_zero)
+            {
+                zero_state[block_index_32x32] = 1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (shared_skip_zero)
+        {
+            return;
+        }
         for (int j = 0; j < 2; j++)
         {
             for (int i = 0; i < 4; i++)
             {
-                int3 _459 = int3(coord + int2(i, j), registers.output_layer);
-                uDequantImg.write(float4(0.0), uint2(_459.xy), uint(_459.z));
+                uDequantImg[comp].write(vec<DEQUANT_OUT_T, 4>(DEQUANT_OUT_T(0.0)), uint2(coord + int2(i, j)), output_layer);
             }
         }
         return;
     }
+    if (local_index == 0u)
+    {
+        zero_state[block_index_32x32] = 0;
+    }
+
     uint ballot = payload_data_u32.data[offset_u32] & 65535u;
     uint q_code = payload_data_u32.data[offset_u32 + 1u] & 255u;
+
+    threadgroup uint shared_sign_scan[4];
+    threadgroup uint shared_sign_offset;
+    threadgroup uint shared_plane_byte_offsets[16];
+    threadgroup ushort shared_control_word[16];
+    threadgroup uchar shared_control_word2[16];
+
     if (local_index < 16u)
     {
         uint control_word = 0u;
-        uint q_bits = 0u;
-        if (extract_bits(ballot, uint(int(local_index)), uint(1)) != 0u)
+        uint control_word2 = 0u;
+        uint ballot_pop = uint(popcount(ballot));
+        if ((ballot & (1u << local_index)) != 0u)
         {
-            uint local_code_offset = uint(int(popcount(extract_bits(ballot, uint(0), uint(int(local_index))))));
+            uint local_code_offset = uint(popcount(extract_bits(ballot, 0u, local_index)));
             control_word = uint(payload_data_u16.data[((offset_u32 * 2u) + 4u) + local_code_offset]);
-            q_bits = uint(payload_data_u8.data[(((offset_u32 * 4u) + 8u) + uint(int(popcount(ballot)) * 2)) + local_code_offset]) & 15u;
+            control_word2 = uint(payload_data_u8.data[(((offset_u32 * 4u) + 8u) + (ballot_pop * 2u)) + local_code_offset]);
         }
+        shared_control_word[local_index] = ushort(control_word);
+        shared_control_word2[local_index] = uchar(control_word2);
+        uint q_bits = control_word2 & 15u;
         uint lsbs = control_word & 21845u;
         uint msbs = control_word & 43690u;
-        uint msbs_shift = msbs >> uint(1);
-        msbs |= msbs_shift;
-        uint byte_cost = uint(int(popcount(lsbs)) + int(popcount(msbs))) + (q_bits * 8u);
-        uint byte_scan = (((offset_u32 * 4u) + 8u) + uint(3 * int(popcount(ballot)))) + simd_prefix_inclusive_sum(byte_cost);
+        msbs |= (msbs >> 1u);
+        uint byte_cost = uint(popcount(lsbs) + popcount(msbs)) + (q_bits * 8u);
+        uint byte_scan = (((offset_u32 * 4u) + 8u) + (3u * ballot_pop)) + simd_prefix_inclusive_sum(byte_cost);
         if (local_index == 15u)
         {
             shared_sign_offset = 8u * byte_scan;
@@ -1436,105 +1283,74 @@ kernel void pyrowave_wavelet_dequant(const device void* spvBufferAliasSet0Bindin
         shared_plane_byte_offsets[local_index] = byte_scan - byte_cost;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2x4 v;
-    int significant_count;
-    if (extract_bits(ballot, uint(int(linear_block)), uint(1)) != 0u)
+
+    float4 v_even = float4(0.0f);
+    float4 v_odd = float4(0.0f);
+    uint sig_mask = 0u;
+    int significant_count = 0;
+
+    if ((ballot & (1u << linear_block)) != 0u)
     {
-        uint local_code_offset_1 = uint(int(popcount(extract_bits(ballot, uint(0), uint(int(linear_block))))));
-        uint control_word_1 = uint(payload_data_u16.data[((offset_u32 * 2u) + 4u) + local_code_offset_1]);
-        uint control_word2 = uint(payload_data_u8.data[(((offset_u32 * 4u) + 8u) + uint(int(popcount(ballot)) * 2)) + local_code_offset_1]);
-        uint param_1 = control_word_1;
-        uint param_2 = control_word2 & 15u;
-        uint param_3 = shared_plane_byte_offsets[linear_block];
-        uint param_4 = block_local_index;
-        v = decode_payload(param_1, param_2, param_3, param_4, payload_data_u8);
-        significant_count = 0;
-        for (int j_1 = 0; j_1 < 2; j_1++)
-        {
-            for (int i_1 = 0; i_1 < 4; i_1++)
-            {
-                significant_count += int(v[j_1][i_1] != 0.0);
-            }
-        }
-        uint param_5 = q_code;
-        float q = decode_quant(param_5);
-        uint param_6 = extract_bits(control_word2, uint(4), uint(4));
-        float inv_scale = q * decode_quant_scale(param_6);
-        v = v * inv_scale;
+        uint control_word = uint(shared_control_word[linear_block]);
+        uint control_word2 = uint(shared_control_word2[linear_block]);
+        decode_payload(control_word, control_word2 & 15u, shared_plane_byte_offsets[linear_block], block_local_index, payload_data_u8, v_even, v_odd, sig_mask);
+        significant_count = int(popcount(sig_mask));
+        float q = decode_quant(q_code);
+        float inv_scale = q * decode_quant_scale(extract_bits(control_word2, 4u, 4u));
+        v_even *= inv_scale;
+        v_odd *= inv_scale;
     }
-    else
-    {
-        v = float2x4(float4(0.0), float4(0.0));
-        significant_count = 0;
-    }
+
     int significant_scan = simd_prefix_inclusive_sum(significant_count);
-    if (gl_SubgroupInvocationID == (gl_SubgroupSize - 1u))
+    if (gl_SubgroupInvocationID == 31u)
     {
         shared_sign_scan[gl_SubgroupID] = uint(significant_scan);
     }
-    if (gl_NumSubgroups <= 8u)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (significant_count != 0)
     {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (gl_SubgroupSize <= 32u)
+        uint sign_offset = (shared_sign_offset + uint(significant_scan)) - uint(significant_count);
+        if (gl_SubgroupID >= 1u) sign_offset += shared_sign_scan[0];
+        if (gl_SubgroupID >= 2u) sign_offset += shared_sign_scan[1];
+        if (gl_SubgroupID >= 3u) sign_offset += shared_sign_scan[2];
+
+        uint word_idx = sign_offset >> 5u;
+        uint sign_word = payload_data_u32.data[word_idx];
+        uint masked_sign_offset = sign_offset & 31u;
+        if (masked_sign_offset != 0u)
         {
-            if (local_index < gl_NumSubgroups)
+            sign_word >>= masked_sign_offset;
+            if (masked_sign_offset + uint(significant_count) > 32u)
             {
-                shared_sign_scan[local_index] = simd_prefix_inclusive_sum(shared_sign_scan[local_index]);
+                sign_word |= (payload_data_u32.data[word_idx + 1u] << (32u - masked_sign_offset));
             }
         }
-        else
+
+        for (int i = 0; i < 4; i++)
         {
-            if (local_index < gl_NumSubgroups)
-            {
-                uint param_7 = shared_sign_scan[local_index];
-                uint _718 = scan_subgroups(param_7, gl_NumSubgroups, gl_SubgroupInvocationID);
-                shared_sign_scan[local_index] = _718;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    else
-    {
-        uint param_8 = local_index;
-        scan_subgroups_fallback(param_8, gl_NumSubgroups, shared_sign_scan);
-    }
-    uint sign_offset = (shared_sign_offset + uint(significant_scan)) - uint(significant_count);
-    if (gl_SubgroupID != 0u)
-    {
-        sign_offset += shared_sign_scan[gl_SubgroupID - 1u];
-    }
-    uint sign_word = payload_data_u32.data[(sign_offset / 32u) + 0u];
-    uint sign_word_upper = payload_data_u32.data[(sign_offset / 32u) + 1u];
-    uint masked_sign_offset = sign_offset & 31u;
-    if (masked_sign_offset != 0u)
-    {
-        sign_word = sign_word >> masked_sign_offset;
-        sign_word |= (sign_word_upper << (32u - masked_sign_offset));
-    }
-    int sign_counter = 0;
-    for (int i_2 = 0; i_2 < 4; i_2++)
-    {
-        for (int j_2 = 0; j_2 < 2; j_2++)
-        {
-            if (v[j_2][i_2] != 0.0)
-            {
-                v[j_2][i_2] *= (1.0 - (2.0 * float(extract_bits(sign_word, uint(sign_counter), uint(1)))));
-                sign_counter++;
-            }
+            uint b0 = (sig_mask >> uint(2 * i + 0)) & 1u;
+            uint s0 = (sign_word & b0) << 31u;
+            sign_word >>= b0;
+            v_even[i] = as_type<float>(as_type<uint>(v_even[i]) | s0);
+
+            uint b1 = (sig_mask >> uint(2 * i + 1)) & 1u;
+            uint s1 = (sign_word & b1) << 31u;
+            sign_word >>= b1;
+            v_odd[i] = as_type<float>(as_type<uint>(v_odd[i]) | s1);
         }
     }
-    for (int j_3 = 0; j_3 < 2; j_3++)
+
+    for (int i = 0; i < 4; i++)
     {
-        for (int i_3 = 0; i_3 < 4; i_3++)
-        {
-            int3 _841 = int3(coord + int2(i_3, j_3), registers.output_layer);
-            uDequantImg.write(float4(v[j_3][i_3]), uint2(_841.xy), uint(_841.z));
-        }
+        uDequantImg[comp].write(vec<DEQUANT_OUT_T, 4>(DEQUANT_OUT_T(v_even[i])), uint2(coord + int2(i, 0)), output_layer);
+        uDequantImg[comp].write(vec<DEQUANT_OUT_T, 4>(DEQUANT_OUT_T(v_odd[i])),  uint2(coord + int2(i, 1)), output_layer);
     }
 }
 
 )PYROWAVE_MSL";
 
+#ifdef PYROWAVE_METAL_INCLUDE_ENCODER_SHADERS
 static const char dwt_msl_source[] = R"PYROWAVE_MSL(
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
@@ -4421,4 +4237,5 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], 
 }
 
 )PYROWAVE_MSL";
+#endif
 }

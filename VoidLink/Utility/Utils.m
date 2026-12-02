@@ -11,6 +11,11 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netdb.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import "LocalizationHelper.h"
@@ -65,6 +70,128 @@ NSString *const deviceName = @"roth";
         }
     }
     return NO;
+}
+
++ (BOOL)isInterfaceNameVPN:(const char *)ifName {
+    if (ifName == NULL || ifName[0] == '\0') {
+        return NO;
+    }
+    NSString *name = [NSString stringWithUTF8String:ifName];
+    if (name.length == 0) {
+        return NO;
+    }
+    return [name localizedCaseInsensitiveContainsString:@"tap"] ||
+           [name localizedCaseInsensitiveContainsString:@"tun"] ||
+           [name localizedCaseInsensitiveContainsString:@"ppp"] ||
+           [name localizedCaseInsensitiveContainsString:@"ipsec"];
+}
+
++ (BOOL)isAddressRoutedOverVPN:(NSString *)address {
+    if (address.length == 0) {
+        return [self isActiveNetworkVPN];
+    }
+
+    NSString *rawHost = [[self addressPortStringToAddress:address] trim];
+    if (rawHost.length == 0) {
+        return [self isActiveNetworkVPN];
+    }
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(rawHost.UTF8String, "47998", &hints, &res) != 0 || res == NULL) {
+        if (res != NULL) {
+            freeaddrinfo(res);
+        }
+        return [self isActiveNetworkVPN];
+    }
+
+    struct sockaddr_storage localAddr;
+    memset(&localAddr, 0, sizeof(localAddr));
+    socklen_t localLen = sizeof(localAddr);
+    BOOL haveLocalAddr = NO;
+
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+            localLen = sizeof(localAddr);
+            if (getsockname(fd, (struct sockaddr *)&localAddr, &localLen) == 0) {
+                haveLocalAddr = YES;
+            }
+        }
+        close(fd);
+        if (haveLocalAddr) {
+            break;
+        }
+    }
+    freeaddrinfo(res);
+
+    if (!haveLocalAddr) {
+        return [self isActiveNetworkVPN];
+    }
+
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0 || ifap == NULL) {
+        if (ifap != NULL) {
+            freeifaddrs(ifap);
+        }
+        return [self isActiveNetworkVPN];
+    }
+
+    BOOL matchedVpn = NO;
+    BOOL matchedNonVpn = NO;
+    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr == NULL || ifa->ifa_name == NULL || (ifa->ifa_flags & IFF_UP) == 0) {
+            continue;
+        }
+        if (ifa->ifa_addr->sa_family != localAddr.ss_family) {
+            continue;
+        }
+
+        BOOL ipMatched = NO;
+        if (localAddr.ss_family == AF_INET) {
+            const struct sockaddr_in *a = (const struct sockaddr_in *)&localAddr;
+            const struct sockaddr_in *b = (const struct sockaddr_in *)ifa->ifa_addr;
+            ipMatched = (a->sin_addr.s_addr == b->sin_addr.s_addr);
+        } else if (localAddr.ss_family == AF_INET6) {
+            const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)&localAddr;
+            const struct sockaddr_in6 *b = (const struct sockaddr_in6 *)ifa->ifa_addr;
+            if (memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(a->sin6_addr)) == 0) {
+                ipMatched = (a->sin6_scope_id == 0 || b->sin6_scope_id == 0 || a->sin6_scope_id == b->sin6_scope_id);
+            } else if (IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr) && IN6_IS_ADDR_LINKLOCAL(&b->sin6_addr)) {
+                // Darwin embeds scope in bytes [2..3] of link-local sin6_addr
+                if (memcmp(&a->sin6_addr.s6_addr[0], &b->sin6_addr.s6_addr[0], 2) == 0 &&
+                    memcmp(&a->sin6_addr.s6_addr[4], &b->sin6_addr.s6_addr[4], 12) == 0) {
+                    unsigned int ifIndex = if_nametoindex(ifa->ifa_name);
+                    ipMatched = (a->sin6_scope_id == 0 || ifIndex == 0 || a->sin6_scope_id == ifIndex);
+                }
+            }
+        }
+
+        if (!ipMatched) {
+            continue;
+        }
+        if ([self isInterfaceNameVPN:ifa->ifa_name]) {
+            matchedVpn = YES;
+        } else {
+            matchedNonVpn = YES;
+        }
+    }
+    freeifaddrs(ifap);
+
+    if (matchedVpn) {
+        return YES;
+    }
+    if (matchedNonVpn) {
+        return NO;
+    }
+    return [self isActiveNetworkVPN];
 }
 
 #if !TARGET_OS_TV

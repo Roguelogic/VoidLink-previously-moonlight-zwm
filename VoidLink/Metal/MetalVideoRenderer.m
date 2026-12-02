@@ -8,6 +8,7 @@
 
 #import "VoidLink-Swift.h"
 #import "MetalVideoRenderer.h"
+#import "FrameQueue.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -20,6 +21,7 @@
 #include <stdatomic.h>
 
 #define MAX_VIDEO_PLANES 3
+#define MAX_PYROWAVE_PIPELINES 6
 
 struct CscParams {
     vector_float3 matrix[3];
@@ -113,10 +115,24 @@ static BOOL useEDR = YES;
 // since it is written on the render thread and read from other threads, and multiple
 // renderer instances can briefly overlap during a session switch.
 static NSString *__currentColorSpace;
+static __weak MetalVideoRenderer *sActiveRenderer = nil;
 
 static void setCurrentColorSpaceName(NSString *name) {
     @synchronized ([MetalVideoRenderer class]) {
         __currentColorSpace = name;
+    }
+}
+
+static NSString *pixelFormatName(MTLPixelFormat format) {
+    switch (format) {
+        case MTLPixelFormatBGRA8Unorm:
+            return @"MTLPixelFormatBGRA8Unorm";
+        case MTLPixelFormatBGRA10_XR:
+            return @"MTLPixelFormatBGRA10_XR";
+        case MTLPixelFormatRGBA16Float:
+            return @"MTLPixelFormatRGBA16Float";
+        default:
+            return [NSString stringWithFormat:@"Unknown: %lu", (unsigned long)format];
     }
 }
 
@@ -134,15 +150,27 @@ typedef struct {
     id<ConnectionCallbacks> _callbacks;
     id<MTLCommandQueue> _commandQueue;
     id<MTLLibrary> _shaderLibrary;
+    id<MTLFunction> _vsDrawFunction;
     id<MTLRenderPipelineState> _videoPipelineState[MAX_VIDEO_PLANES];
     MTLPixelFormat _videoPipelinePixelFormat[MAX_VIDEO_PLANES];
-    id<MTLRenderPipelineState> _pyrowavePipelineState;
-    MTLPixelFormat _pyrowavePipelinePixelFormat;
-    BOOL _pyrowavePipelineIsLinear;
-    BOOL _pyrowavePipelineIs10Bit;
+    id<MTLRenderPipelineState> _pyrowavePipelineStates[MAX_PYROWAVE_PIPELINES];
+    MTLPixelFormat _pyrowavePipelineFormats[MAX_PYROWAVE_PIPELINES];
+    BOOL _pyrowavePipelineLinearFlags[MAX_PYROWAVE_PIPELINES];
+    BOOL _pyrowavePipeline10BitFlags[MAX_PYROWAVE_PIPELINES];
+    NSUInteger _pyrowavePipelineCount;
     BOOL _usingLinearEDR;
     BOOL _lastIsHdr;
     BOOL _lastIs10Bit;
+    BOOL _supportsBGRA10XR;
+    MTLPixelFormat _requestedLayerPixelFormat;
+    NSString *_requestedLayerColorSpaceName;
+    BOOL _requestedLayerEDR;
+    BOOL _requestedLayerUsesLinearEDR;
+    uint64_t _desiredLayerConfigGen;
+    atomic_uint_fast64_t _appliedLayerConfigGen;
+    NSCondition *_layerConfigCondition;
+    atomic_bool _isStoppingAtomic;
+    atomic_bool _isShutDown;
     MTLRenderPassDescriptor *_renderPassDescriptor;
     CVMetalTextureCacheRef _textureCache;
 
@@ -164,7 +192,154 @@ typedef struct {
     atomic_int _acquiredSlots;
 }
 
+@synthesize commandQueue = _commandQueue;
 @synthesize inFlightSemaphore = _inFlightSemaphore;
+
++ (BOOL)supportsBGRA10XRForDevice:(nullable id<MTLDevice>)device {
+#if TARGET_OS_SIMULATOR
+    (void)device;
+    return NO;
+#else
+    if (!device) {
+        return NO;
+    }
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        return [device supportsFamily:MTLGPUFamilyApple3];
+    }
+    return NO;
+#endif
+}
+
+- (BOOL)isStopping {
+    return atomic_load_explicit(&_isStoppingAtomic, memory_order_acquire) ? YES : NO;
+}
+
+- (void)setIsStopping:(BOOL)isStopping {
+    const bool next = isStopping ? true : false;
+    const bool prev = atomic_exchange_explicit(&_isStoppingAtomic, next, memory_order_acq_rel);
+    if (next && !prev && _layerConfigCondition) {
+        [_layerConfigCondition lock];
+        [_layerConfigCondition broadcast];
+        [_layerConfigCondition unlock];
+    }
+}
+
+- (void)scheduleLayerUpdateWithBlock:(void (^)(void))applyBlock {
+    const uint64_t gen = ++_desiredLayerConfigGen;
+    __weak MetalVideoRenderer *weakSelf = self;
+    void (^wrappedBlock)(void) = ^{
+        MetalVideoRenderer *strongSelf = weakSelf;
+        if (!strongSelf || atomic_load_explicit(&strongSelf->_isShutDown, memory_order_acquire)) {
+            return;
+        }
+        applyBlock();
+        [strongSelf->_layerConfigCondition lock];
+        atomic_store_explicit(&strongSelf->_appliedLayerConfigGen, gen, memory_order_release);
+        [strongSelf->_layerConfigCondition broadcast];
+        [strongSelf->_layerConfigCondition unlock];
+    };
+    if ([NSThread isMainThread]) {
+        wrappedBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), wrappedBlock);
+    }
+}
+
+- (BOOL)waitForPendingLayerConfig {
+    const uint64_t targetGen = _desiredLayerConfigGen;
+    if (atomic_load_explicit(&_appliedLayerConfigGen, memory_order_acquire) >= targetGen) {
+        return YES;
+    }
+
+    const CFTimeInterval deadline = CACurrentMediaTime() + 0.05;
+    [_layerConfigCondition lock];
+    while (atomic_load_explicit(&_appliedLayerConfigGen, memory_order_acquire) < targetGen) {
+        if (self.isStopping ||
+            atomic_load_explicit(&_isShutDown, memory_order_acquire) ||
+            [NSThread currentThread].isCancelled) {
+            [_layerConfigCondition unlock];
+            return NO;
+        }
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now >= deadline) {
+            [_layerConfigCondition unlock];
+            return NO;
+        }
+        CFTimeInterval step = fmin(0.01, deadline - now);
+        [_layerConfigCondition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:step]];
+    }
+    [_layerConfigCondition unlock];
+    return YES;
+}
+
+- (nullable id<MTLLibrary>)ensureShaderLibrary {
+    if (!_shaderLibrary) {
+        _shaderLibrary = [_device newDefaultLibrary];
+    }
+    return _shaderLibrary;
+}
+
+- (nullable id<MTLRenderPipelineState>)pyrowavePipelineForPixelFormat:(MTLPixelFormat)pixelFormat
+                                                            useLinear:(BOOL)useLinear
+                                                              is10Bit:(BOOL)is10Bit {
+    for (NSUInteger i = 0; i < _pyrowavePipelineCount; i++) {
+        if (_pyrowavePipelineStates[i] &&
+            _pyrowavePipelineFormats[i] == pixelFormat &&
+            _pyrowavePipelineLinearFlags[i] == useLinear &&
+            _pyrowavePipeline10BitFlags[i] == is10Bit) {
+            return _pyrowavePipelineStates[i];
+        }
+    }
+
+    id<MTLLibrary> library = [self ensureShaderLibrary];
+    if (!library) {
+        Log(LOG_E, @"Failed to load default Metal shader library");
+        return nil;
+    }
+    if (!_vsDrawFunction) {
+        _vsDrawFunction = [library newFunctionWithName:@"vs_draw"];
+    }
+    NSString *fragName = useLinear ? @"yuvToLinearTriplanar"
+                                   : (is10Bit ? @"ps_draw_triplanar_10bit" : @"ps_draw_triplanar_8bit");
+    id<MTLFunction> fragFunc = [library newFunctionWithName:fragName];
+    if (!_vsDrawFunction || !fragFunc) {
+        Log(LOG_E, @"Missing Metal shader functions for PyroWave (%@)", fragName);
+        return nil;
+    }
+
+    MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
+    pipelineDesc.colorAttachments[0].pixelFormat = pixelFormat;
+    pipelineDesc.vertexBuffers[0].mutability = MTLMutabilityImmutable;
+    pipelineDesc.vertexFunction = _vsDrawFunction;
+    pipelineDesc.fragmentFunction = fragFunc;
+
+    NSError *error = nil;
+    id<MTLRenderPipelineState> pipeline = [_device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+    if (!pipeline) {
+        Log(LOG_E, @"Failed to create PyroWave pipeline state (%@, fmt=%lu): %@", fragName, (unsigned long)pixelFormat, error);
+        return nil;
+    }
+
+    NSUInteger slot = (_pyrowavePipelineCount < MAX_PYROWAVE_PIPELINES) ? _pyrowavePipelineCount++ : 0;
+    _pyrowavePipelineStates[slot] = pipeline;
+    _pyrowavePipelineFormats[slot] = pixelFormat;
+    _pyrowavePipelineLinearFlags[slot] = useLinear;
+    _pyrowavePipeline10BitFlags[slot] = is10Bit;
+    return pipeline;
+}
+
+- (void)prewarmPyroWavePipelines {
+    if (![self ensureShaderLibrary]) {
+        return;
+    }
+    [self pyrowavePipelineForPixelFormat:MTLPixelFormatBGRA8Unorm useLinear:NO is10Bit:NO];
+    [self pyrowavePipelineForPixelFormat:(_supportsBGRA10XR ? MTLPixelFormatBGRA10_XR : MTLPixelFormatBGRA8Unorm)
+                               useLinear:NO
+                                 is10Bit:YES];
+    if (_hdrEnabled) {
+        [self pyrowavePipelineForPixelFormat:MTLPixelFormatRGBA16Float useLinear:YES is10Bit:YES];
+    }
+}
 
 - (instancetype)initWithMetalDevice:(id<MTLDevice>)device drawablePixelFormat:(MTLPixelFormat)drawablePixelFormat settings:(TemporarySettings* )currentSettings {
     self = [super init];
@@ -191,7 +366,16 @@ typedef struct {
         _lastPresented = 0.0f;
         _inFlightSemaphore = dispatch_semaphore_create(_maxFramesInFlight);
         atomic_init(&_acquiredSlots, 0);
-        _isStopping = NO;
+        _supportsBGRA10XR = [MetalVideoRenderer supportsBGRA10XRForDevice:_device];
+        _requestedLayerPixelFormat = drawablePixelFormat;
+        _requestedLayerColorSpaceName = (__bridge NSString *)kCGColorSpaceITUR_709;
+        _requestedLayerEDR = NO;
+        _requestedLayerUsesLinearEDR = NO;
+        _desiredLayerConfigGen = 0;
+        atomic_init(&_appliedLayerConfigGen, 0);
+        _layerConfigCondition = [[NSCondition alloc] init];
+        atomic_init(&_isStoppingAtomic, false);
+        atomic_init(&_isShutDown, false);
 
         CFStringRef keys[1] = {kCVMetalTextureUsage};
         NSUInteger values[1] = {MTLTextureUsageShaderRead};
@@ -206,13 +390,25 @@ typedef struct {
         
         if (@available(iOS 14.0, *)) _nonFullHdrColorSpace = kCGColorSpaceITUR_2100_PQ;
         else _nonFullHdrColorSpace =  kCGColorSpaceITUR_2020;
-        _nonFullHdrPixelFormat = MTLPixelFormatRGBA16Float;
+        _nonFullHdrPixelFormat = _supportsBGRA10XR ? MTLPixelFormatBGRA10_XR : MTLPixelFormatRGBA16Float;
+
+        [self prewarmPyroWavePipelines];
+
+        @synchronized ([MetalVideoRenderer class]) {
+            sActiveRenderer = self;
+        }
     }
     return self;
 }
 
 - (void)dealloc {
     Log(LOG_I, @"MetalVideoRenderer dealloc");
+
+    @synchronized ([MetalVideoRenderer class]) {
+        if (sActiveRenderer == self) {
+            sActiveRenderer = nil;
+        }
+    }
 
     while (atomic_load_explicit(&_acquiredSlots, memory_order_acquire) > 0) {
         [self releaseFrameSlot];
@@ -235,8 +431,13 @@ typedef struct {
         }
         _videoPipelinePixelFormat[i] = MTLPixelFormatInvalid;
     }
-    _pyrowavePipelineState = nil;
-    _pyrowavePipelinePixelFormat = MTLPixelFormatInvalid;
+    for (NSUInteger i = 0; i < MAX_PYROWAVE_PIPELINES; i++) {
+        _pyrowavePipelineStates[i] = nil;
+        _pyrowavePipelineFormats[i] = MTLPixelFormatInvalid;
+    }
+    _pyrowavePipelineCount = 0;
+    _vsDrawFunction = nil;
+    _shaderLibrary = nil;
     
     // Properly release texture cache
     if (_textureCache) {
@@ -291,6 +492,24 @@ typedef struct {
 
     CFDictionaryRef ext = [frame getFormatDescExtensions];
     CFStringRef frame_trc = ext ? CFDictionaryGetValue(ext, kCVImageBufferTransferFunctionKey) : nil;
+    NSString *frameTrcStr = frame_trc ? [(__bridge NSString *)frame_trc copy] : nil;
+    (void)frameTrcStr;
+
+    NSData *masteringDisplayData = nil;
+    NSData *contentLightData = nil;
+    if (@available(iOS 16.0, tvOS 16.0, *)) {
+        CVPixelBufferRef imageBuffer = frame.imageBuffer;
+        if (imageBuffer) {
+            CFDataRef masteringDisplayColorVolume = CVBufferCopyAttachment(imageBuffer, kCVImageBufferMasteringDisplayColorVolumeKey, nil);
+            CFDataRef contentLightLevel = CVBufferCopyAttachment(imageBuffer, kCVImageBufferContentLightLevelInfoKey, nil);
+            if (masteringDisplayColorVolume) {
+                masteringDisplayData = CFBridgingRelease(masteringDisplayColorVolume);
+            }
+            if (contentLightLevel) {
+                contentLightData = CFBridgingRelease(contentLightLevel);
+            }
+        }
+    }
 
     // These can only be changed on the main thread
     void (^updateLayerBlock)(void) = ^{
@@ -317,36 +536,20 @@ typedef struct {
                 break;
         }
 
-        CGColorSpaceRef colorspace = CGColorSpaceCreateWithName(name);
-        layer.colorspace = colorspace;
-        CGColorSpaceRelease(colorspace);
+        CGColorSpaceRef cgColorspace = CGColorSpaceCreateWithName(name);
+        layer.colorspace = cgColorspace;
+        CGColorSpaceRelease(cgColorspace);
 
         // CAEDRMetadata is only available on iOS 16.0+
         if (@available(iOS 16.0, tvOS 16.0, *)) {
-            CVPixelBufferRef imageBuffer = frame.imageBuffer;
             const float opticalOutputScale = 100.0f;
-            if (imageBuffer) {
-                CFDataRef masteringDisplayColorVolume = CVBufferCopyAttachment(imageBuffer, kCVImageBufferMasteringDisplayColorVolumeKey, nil);
-                CFDataRef contentLightLevel = CVBufferCopyAttachment(imageBuffer, kCVImageBufferContentLightLevelInfoKey, nil);
-
-                if (masteringDisplayColorVolume) {
-                    layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:(__bridge NSData *)masteringDisplayColorVolume
-                                                                        contentInfo:contentLightLevel ? (__bridge NSData *)contentLightLevel : nil
-                                                                 opticalOutputScale:opticalOutputScale];
-                    CFRelease(masteringDisplayColorVolume);
-                } else {
-                    layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:0.005f
-                                                                        maxLuminance:1000.0f
-                                                                  opticalOutputScale:opticalOutputScale];
-                }
-
-                if (contentLightLevel) {
-                    CFRelease(contentLightLevel);
-                }
-
+            if (masteringDisplayData) {
+                layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:masteringDisplayData
+                                                                    contentInfo:contentLightData
+                                                             opticalOutputScale:opticalOutputScale];
                 LogOnce(LOG_I, @"EDRMetadata set to colorspace %@, transfer function %@, %@",
                        layer.colorspace,
-                       frame_trc ? (__bridge NSString *)frame_trc : @"<none>",
+                       frameTrcStr ?: @"<none>",
                        layer.EDRMetadata);
             } else {
                 layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:0.005f
@@ -355,18 +558,13 @@ typedef struct {
                 LogOnce(LOG_I, @"EDRMetadata set (default HDR10) to colorspace %@, %@", layer.colorspace, layer.EDRMetadata);
             }
         } else {
-            LogOnce(LOG_I, @"EDRMetadata not available on iOS < 16.0, colorspace %@, transfer function %@", 
-                   layer.colorspace, 
-                   frame_trc ? (__bridge NSString *)frame_trc : @"<none>");
+            LogOnce(LOG_I, @"EDRMetadata not available on iOS < 16.0, colorspace %@, transfer function %@",
+                   layer.colorspace,
+                   frameTrcStr ?: @"<none>");
         }
     };
     
-    // Check if we're already on the main thread
-    if ([NSThread isMainThread]) {
-        updateLayerBlock();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), updateLayerBlock);
-    }
+    [self scheduleLayerUpdateWithBlock:updateLayerBlock];
 }
 #endif
 
@@ -404,6 +602,9 @@ typedef struct {
 }
 
 - (BOOL)updateColorSpaceForFrame:(Frame *)frame toLayer:(CAMetalLayer *)layer layerDidChange:(BOOL *)layerDidChange {
+    if (!frame || !layer) {
+        return NO;
+    }
     BOOL isMetalPlanes = (frame.metalPlanes.count == 3);
     BOOL frameIsHdr = isMetalPlanes ? frame.metalIsHdr : NO;
     BOOL frameIs10Bit = isMetalPlanes ? frame.metalIs10Bit : NO;
@@ -416,7 +617,7 @@ typedef struct {
             CVMetalTextureCacheFlush(_textureCache, 0);
         }
         CGColorSpaceRef newColorSpace = nil;
-        MTLPixelFormat newPixelFormat = layer.pixelFormat;
+        MTLPixelFormat newPixelFormat = _requestedLayerPixelFormat;
         BOOL isHDR = NO;
         _usingLinearEDR = NO;
         struct ParamBuffer paramBuffer;
@@ -424,14 +625,14 @@ typedef struct {
         switch (colorspace) {
             case COLORSPACE_REC_709:
                 newColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
-                newPixelFormat = MTLPixelFormatBGRA8Unorm;
+                newPixelFormat = (isMetalPlanes && frameIs10Bit && _supportsBGRA10XR)
+                    ? MTLPixelFormatBGRA10_XR
+                    : MTLPixelFormatBGRA8Unorm;
                 paramBuffer.cscParams = (fullRange ? k_CscParams_Bt709Full : k_CscParams_Bt709Lim);
                 break;
             case COLORSPACE_REC_2020: {
                 if (isMetalPlanes) {
                     isHDR = frameIsHdr;
-                    newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
-                    newPixelFormat = _nonFullHdrPixelFormat;
                 } else {
                     // Frames without a format description (e.g. produced for the AVSB
                     // backend) must not crash us here
@@ -439,79 +640,136 @@ typedef struct {
                     CFStringRef frame_trc = ext ? CFDictionaryGetValue(ext, kCVImageBufferTransferFunctionKey) : NULL;
                     if (frame_trc && CFEqual(frame_trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) {
                         isHDR = YES;
-                        newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
-                        newPixelFormat = _nonFullHdrPixelFormat;
-                    } else {
-                        // SDR 2020, I'm not sure it's possible to stream this though
-                        newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
-                        newPixelFormat = _nonFullHdrPixelFormat;
                     }
                 }
                 if (isHDR) {
+                    newColorSpace = CGColorSpaceCreateWithName(_nonFullHdrColorSpace);
+                    newPixelFormat = _nonFullHdrPixelFormat;
                     paramBuffer.cscParams = (fullRange ? k_CscParams_Bt2020Full_10bit : k_CscParams_Bt2020Lim_10bit);
                 } else {
+                    newColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2020);
+                    newPixelFormat = _supportsBGRA10XR ? MTLPixelFormatBGRA10_XR : MTLPixelFormatBGRA8Unorm;
                     paramBuffer.cscParams = (fullRange ? k_CscParams_Bt2020Full : k_CscParams_Bt2020Lim);
                 }
                 break;
             }
             case COLORSPACE_REC_601:
+            default:
                 newColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                newPixelFormat = MTLPixelFormatBGRA8Unorm;
+                newPixelFormat = (isMetalPlanes && frameIs10Bit && _supportsBGRA10XR)
+                    ? MTLPixelFormatBGRA10_XR
+                    : MTLPixelFormatBGRA8Unorm;
                 paramBuffer.cscParams = (fullRange ? k_CscParams_Bt601Full : k_CscParams_Bt601Lim);
+                break;
         }
 
-        // The CAMetalLayer retains the CGColorSpace
-        if (newColorSpace || newPixelFormat != layer.pixelFormat) {
+        BOOL canUseEDR = NO;
+#if !TARGET_OS_TV
+        if (@available(iOS 16.0, tvOS 16.0, *)) {
+            canUseEDR = useEDR && [CAEDRMetadata isAvailable] && _hdrEnabled && isHDR;
+        }
+#endif
+        _usingLinearEDR = canUseEDR;
+
+        NSString *targetLayerColorSpaceName = nil;
+        if (canUseEDR) {
+#if !TARGET_OS_TV
+            if (colorspace == COLORSPACE_REC_2020) {
+                if (@available(iOS 12.3, *)) {
+                    targetLayerColorSpaceName = (__bridge NSString *)kCGColorSpaceExtendedLinearITUR_2020;
+                } else {
+                    targetLayerColorSpaceName = (__bridge NSString *)kCGColorSpaceExtendedLinearSRGB;
+                }
+            } else {
+                targetLayerColorSpaceName = (__bridge NSString *)kCGColorSpaceExtendedLinearSRGB;
+            }
+#endif
+        } else if (newColorSpace) {
+            targetLayerColorSpaceName = (__bridge NSString *)CGColorSpaceGetName(newColorSpace);
+        }
+
+        MTLPixelFormat targetLayerPixelFormat = canUseEDR ? MTLPixelFormatRGBA16Float : newPixelFormat;
+        BOOL targetLayerEDR = NO;
+#if !TARGET_OS_TV
+        if (@available(iOS 16.0, *)) {
+            targetLayerEDR = canUseEDR ? YES : isHDR;
+        }
+#endif
+
+        BOOL colorSpaceChanged = (targetLayerColorSpaceName != nil) &&
+            (!_requestedLayerColorSpaceName || ![_requestedLayerColorSpaceName isEqualToString:targetLayerColorSpaceName]);
+        BOOL pixelFormatChanged = (targetLayerPixelFormat != _requestedLayerPixelFormat);
+        BOOL edrStateChanged = (targetLayerEDR != _requestedLayerEDR);
+        BOOL linearEDRChanged = (canUseEDR != _requestedLayerUsesLinearEDR);
+
+        if (colorSpaceChanged || pixelFormatChanged || edrStateChanged || linearEDRChanged) {
             *layerDidChange = YES;
-            if (newColorSpace) {
+            if (colorSpaceChanged && targetLayerColorSpaceName) {
                 Log(LOG_I,
                     @"Frame colorspace %@ - changing MetalLayer's colorspace to %@",
                     colorspace == COLORSPACE_REC_709        ? @"REC_709"
                         : colorspace == COLORSPACE_REC_2020 ? @"REC_2020"
                         : colorspace == COLORSPACE_REC_601  ? @"REC_601 (sRGB)"
                                                             : [NSString stringWithFormat:@"Unknown: %d", colorspace],
-                    newColorSpace);
+                    targetLayerColorSpaceName);
             }
-            if (newPixelFormat != layer.pixelFormat) {
+            if (pixelFormatChanged) {
                 Log(LOG_I,
                     @"Frame pixel format %@ - changing MetalLayer's pixel format to %@",
-                    layer.pixelFormat == MTLPixelFormatBGRA8Unorm         ? @"MTLPixelFormatBGRA8Unorm"
-                        : layer.pixelFormat == MTLPixelFormatBGRA10_XR ? @"MTLPixelFormatBGRA10_XR"
-                                                                          : [NSString stringWithFormat:@"Unknown: %lu", layer.pixelFormat],
-                    newPixelFormat == MTLPixelFormatBGRA8Unorm         ? @"MTLPixelFormatBGRA8Unorm"
-                        : newPixelFormat == MTLPixelFormatBGRA10_XR ? @"MTLPixelFormatBGRA10_XR"
-                                                                       : [NSString stringWithFormat:@"Unknown: %lu", (unsigned long)newPixelFormat]);
+                    pixelFormatName(_requestedLayerPixelFormat),
+                    pixelFormatName(targetLayerPixelFormat));
             }
 
+            _requestedLayerPixelFormat = targetLayerPixelFormat;
+            _requestedLayerColorSpaceName = [targetLayerColorSpaceName copy];
+            _requestedLayerEDR = targetLayerEDR;
+            _requestedLayerUsesLinearEDR = canUseEDR;
+
 #if TARGET_OS_TV
-            // These can only be changed on the main thread
-            dispatch_sync(dispatch_get_main_queue(), ^{
-                layer.colorspace = newColorSpace;
-                layer.pixelFormat = newPixelFormat;
-            });
+            id retainedColorSpace = newColorSpace ? CFBridgingRelease(newColorSpace) : nil;
+            newColorSpace = NULL;
+            NSString *colorSpaceName = retainedColorSpace ? CFBridgingRelease(CGColorSpaceCopyName((__bridge CGColorSpaceRef)retainedColorSpace)) : nil;
+            [self scheduleLayerUpdateWithBlock:^{
+                if (retainedColorSpace) {
+                    layer.colorspace = (__bridge CGColorSpaceRef)retainedColorSpace;
+                }
+                layer.pixelFormat = targetLayerPixelFormat;
+            }];
+            setCurrentColorSpaceName(colorSpaceName);
 #else
-            BOOL canUseEDR = NO;
-            if (@available(iOS 16.0, tvOS 16.0, *)) {
-                canUseEDR = useEDR && [CAEDRMetadata isAvailable] && _hdrEnabled && isHDR;
-            }
-            _usingLinearEDR = canUseEDR;
             if (canUseEDR) {
                 [self applyEDRFromFrame:frame withColorspace:colorspace toLayer:layer];
+                setCurrentColorSpaceName([targetLayerColorSpaceName copy]);
+                if (newColorSpace) {
+                    CGColorSpaceRelease(newColorSpace);
+                    newColorSpace = NULL;
+                }
             } else {
-                // These can only be changed on the main thread
-                dispatch_sync(dispatch_get_main_queue(), ^{
+                id retainedColorSpace = newColorSpace ? CFBridgingRelease(newColorSpace) : nil;
+                newColorSpace = NULL;
+                NSString *colorSpaceName = retainedColorSpace ? CFBridgingRelease(CGColorSpaceCopyName((__bridge CGColorSpaceRef)retainedColorSpace)) : nil;
+                [self scheduleLayerUpdateWithBlock:^{
                     if (@available(iOS 16.0, *)) {
-                        if (isHDR) {
-                            layer.wantsExtendedDynamicRangeContent = YES;
+                        layer.wantsExtendedDynamicRangeContent = isHDR;
+                        if (!isHDR) {
+                            layer.EDRMetadata = nil;
                         }
                     }
-                    layer.colorspace = newColorSpace;
-                    layer.pixelFormat = newPixelFormat;
-                });
+                    if (retainedColorSpace) {
+                        layer.colorspace = (__bridge CGColorSpaceRef)retainedColorSpace;
+                    }
+                    layer.pixelFormat = targetLayerPixelFormat;
+                }];
+                setCurrentColorSpaceName(colorSpaceName);
             }
 #endif
-            setCurrentColorSpaceName(newColorSpace ? CFBridgingRelease(CGColorSpaceCopyName(newColorSpace)) : nil);
-            CGColorSpaceRelease(newColorSpace);
+        } else {
+            NSString *colorSpaceName = targetLayerColorSpaceName ? [targetLayerColorSpaceName copy] : nil;
+            setCurrentColorSpaceName(colorSpaceName);
+            if (newColorSpace) {
+                CGColorSpaceRelease(newColorSpace);
+                newColorSpace = NULL;
+            }
         }
 
         // Create the new colorspace parameter buffer for our fragment shader
@@ -603,6 +861,19 @@ typedef struct {
     return YES;
 }
 
+- (void)releaseSupersededFrame:(Frame *)frame {
+    if (!frame) {
+        return;
+    }
+    if (frame.releaseBlock) {
+        frame.releaseBlock();
+        frame.releaseBlock = nil;
+    }
+    frame.metalPlanes = nil;
+    frame.metalReadyEvent = nil;
+    frame.metalReadyValue = 0;
+}
+
 - (void)renderFrame:(Frame *)frame toLayer:(CAMetalLayer *)layer {
     @autoreleasepool {
         BOOL submitted = NO;
@@ -618,6 +889,61 @@ typedef struct {
             BOOL layerDidChange = NO;
             if (![self updateColorSpaceForFrame:frame toLayer:layer layerDidChange:&layerDidChange]) {
                 return;
+            }
+            if (![self waitForPendingLayerConfig]) {
+                return;
+            }
+
+            // Acquire the drawable before committing to frame-specific GPU setup so low-latency
+            // rendering can immediately swap to any newer frame that arrived during the wait.
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            if (!drawable) {
+                Log(LOG_E, @"Failed to get nextDrawable");
+                return;
+            }
+            if (self.isStopping) {
+                Log(LOG_I, @"[MetalVideoRenderer] isStopping after nextDrawable");
+                return;
+            }
+
+            FrameQueue *frameQueue = [FrameQueue sharedInstance];
+            if (_framePacingMode == FramePacingModeOff || frameQueue.latestFrameOnly) {
+                Frame *newerFrame = nil;
+                while (!self.isStopping) {
+                    Frame *candidate = [frameQueue dequeue];
+                    if (!candidate) {
+                        break;
+                    }
+                    if (newerFrame) {
+                        [self releaseSupersededFrame:newerFrame];
+                    }
+                    newerFrame = candidate;
+                }
+                if (self.isStopping) {
+                    [self releaseSupersededFrame:newerFrame];
+                    return;
+                }
+                if (newerFrame) {
+                    [self releaseSupersededFrame:frame];
+                    frame = newerFrame;
+                    BOOL newerLayerDidChange = NO;
+                    if (![self updateColorSpaceForFrame:frame toLayer:layer layerDidChange:&newerLayerDidChange]) {
+                        return;
+                    }
+                    if (newerLayerDidChange) {
+                        layerDidChange = YES;
+                        if (![self waitForPendingLayerConfig]) {
+                            return;
+                        }
+                        if (_requestedLayerPixelFormat != drawable.texture.pixelFormat) {
+                            drawable = nil;
+                            drawable = [layer nextDrawable];
+                            if (!drawable || self.isStopping) {
+                                return;
+                            }
+                        }
+                    }
+                }
             }
 
             // Handle changes to the video size or drawable size
@@ -653,22 +979,6 @@ typedef struct {
 
             if (layerDidChange && frame.frameNumber > 1) {
                 Log(LOG_I, @"Metal frame changed layer's colorspace and/or pixel format");
-                // Invalidate all pipeline states since pixel format affects all of them
-                for (int i = 0; i < MAX_VIDEO_PLANES; i++) {
-                    if (_videoPipelineState[i]) {
-                        _videoPipelineState[i] = nil;
-                    }
-                    _videoPipelinePixelFormat[i] = MTLPixelFormatInvalid;
-                }
-                _pyrowavePipelineState = nil;
-                _pyrowavePipelinePixelFormat = MTLPixelFormatInvalid;
-            }
-
-            // Get the next drawable early to get its pixel format
-            id<CAMetalDrawable> drawable = [layer nextDrawable];
-            if (!drawable) {
-                Log(LOG_E, @"Failed to get nextDrawable");
-                return;
             }
 
             // Get the framebuffer pixel format for pipeline creation
@@ -678,29 +988,12 @@ typedef struct {
             if (isMetalPlanes) {
                 BOOL useLinear = (framebufferPixelFormat == MTLPixelFormatRGBA16Float && _usingLinearEDR);
                 BOOL is10Bit = frame.metalIs10Bit;
-                if (!_pyrowavePipelineState ||
-                    _pyrowavePipelinePixelFormat != framebufferPixelFormat ||
-                    _pyrowavePipelineIsLinear != useLinear ||
-                    _pyrowavePipelineIs10Bit != is10Bit) {
-                    MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
-                    id<MTLLibrary> defaultLibrary = [_device newDefaultLibrary];
-                    NSString *fragName = useLinear ? @"yuvToLinearTriplanar"
-                                                   : (is10Bit ? @"ps_draw_triplanar_10bit" : @"ps_draw_triplanar_8bit");
-                    pipelineDesc.colorAttachments[0].pixelFormat = framebufferPixelFormat;
-                    pipelineDesc.vertexBuffers[0].mutability = MTLMutabilityImmutable;
-                    pipelineDesc.vertexFunction = [defaultLibrary newFunctionWithName:@"vs_draw"];
-                    pipelineDesc.fragmentFunction = [defaultLibrary newFunctionWithName:fragName];
-                    NSError *error = nil;
-                    _pyrowavePipelineState = [_device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
-                    if (!_pyrowavePipelineState) {
-                        Log(LOG_E, @"Failed to create PyroWave pipeline state (%@): %@", fragName, error);
-                        return;
-                    }
-                    _pyrowavePipelinePixelFormat = framebufferPixelFormat;
-                    _pyrowavePipelineIsLinear = useLinear;
-                    _pyrowavePipelineIs10Bit = is10Bit;
+                activePipelineState = [self pyrowavePipelineForPixelFormat:framebufferPixelFormat
+                                                                  useLinear:useLinear
+                                                                    is10Bit:is10Bit];
+                if (!activePipelineState) {
+                    return;
                 }
-                activePipelineState = _pyrowavePipelineState;
             } else {
                 // Check if we need to recreate pipeline state due to pixel format change
                 if (!_videoPipelineState[planes] || _videoPipelinePixelFormat[planes] != framebufferPixelFormat) {
@@ -709,9 +1002,12 @@ typedef struct {
                             planes, (unsigned long)_videoPipelinePixelFormat[planes], (unsigned long)framebufferPixelFormat);
                     }
                     MTLRenderPipelineDescriptor *pipelineDesc = [MTLRenderPipelineDescriptor new];
-                    id<MTLLibrary> defaultLibrary = [_device newDefaultLibrary];
+                    id<MTLLibrary> defaultLibrary = [self ensureShaderLibrary];
+                    if (!_vsDrawFunction) {
+                        _vsDrawFunction = [defaultLibrary newFunctionWithName:@"vs_draw"];
+                    }
 
-                    id<MTLFunction> vertexVsDraw = [defaultLibrary newFunctionWithName:@"vs_draw"];
+                    id<MTLFunction> vertexVsDraw = _vsDrawFunction;
                     id<MTLFunction> yuvToLinear = [defaultLibrary newFunctionWithName:@"yuvToLinear"];
 
                     BOOL is10BitInput = (pixelFormatType == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
@@ -859,8 +1155,12 @@ typedef struct {
                 [renderEncoder setFragmentBuffer:_CscParamsBuffer offset:0 atIndex:0];
             }
 #if !TARGET_OS_TV
-            if (layer.pixelFormat == MTLPixelFormatRGBA16Float) {
-                [self pollCurrentEDRHeadroom];
+            if (framebufferPixelFormat == MTLPixelFormatRGBA16Float) {
+                // Shaders-Linear.metal (yuvToLinearTriplanar) does not read edrHeadroom,
+                // so avoid per-frame UIKit screen/lock queries on the PyroWave path.
+                if (!isMetalPlanes) {
+                    [self pollCurrentEDRHeadroom];
+                }
                 [renderEncoder setFragmentBytes:&_currentEDRHeadroom length:sizeof(float) atIndex:1];
             }
 #endif
@@ -961,6 +1261,12 @@ typedef struct {
 }
 
 - (void)shutdown {
+    @synchronized ([MetalVideoRenderer class]) {
+        if (sActiveRenderer == self) {
+            sActiveRenderer = nil;
+        }
+    }
+    atomic_store_explicit(&_isShutDown, true, memory_order_release);
     if (!self.isStopping) {
         self.isStopping = YES;
         Log(LOG_I, @"[MetalVideoRenderer] shutdown");
@@ -977,8 +1283,15 @@ typedef struct {
             }
             _videoPipelinePixelFormat[i] = MTLPixelFormatInvalid;
         }
-        _pyrowavePipelineState = nil;
-        _pyrowavePipelinePixelFormat = MTLPixelFormatInvalid;
+        for (NSUInteger i = 0; i < MAX_PYROWAVE_PIPELINES; i++) {
+            _pyrowavePipelineStates[i] = nil;
+            _pyrowavePipelineFormats[i] = MTLPixelFormatInvalid;
+        }
+        _pyrowavePipelineCount = 0;
+    } else if (_layerConfigCondition) {
+        [_layerConfigCondition lock];
+        [_layerConfigCondition broadcast];
+        [_layerConfigCondition unlock];
     }
 }
 
@@ -993,6 +1306,13 @@ typedef struct {
 + (NSString *)currentColorSpace {
     @synchronized ([MetalVideoRenderer class]) {
         return __currentColorSpace;
+    }
+}
+
++ (nullable id<MTLCommandQueue>)activeCommandQueue {
+    @synchronized ([MetalVideoRenderer class]) {
+        MetalVideoRenderer *renderer = sActiveRenderer;
+        return renderer ? renderer.commandQueue : nil;
     }
 }
 

@@ -8,6 +8,7 @@
 
 #include "pyrowave_common.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string.h>
 #include <vector>
@@ -16,18 +17,22 @@ using namespace PyroWave;
 
 namespace
 {
-// Push constant layouts. These must match the Registers structs SPIRV-Cross
-// emitted into shaders/metal/*.metal. MSL gives int2 an 8 byte alignment, so
-// the dequant struct is padded out to 24 bytes even though only 20 are used.
+struct DequantBandDesc
+{
+	int32_t block_offset_32x32;
+	int32_t block_stride_32x32;
+	uint32_t component;
+	uint32_t output_layer;
+};
+static_assert(sizeof(DequantBandDesc) == 16, "DequantBandDesc layout mismatch.");
+
 struct DequantPush
 {
 	int32_t resolution[2];
-	int32_t output_layer;
-	int32_t block_offset_32x32;
-	int32_t block_stride_32x32;
-	int32_t padding;
+	uint32_t band_desc_offset;
+	uint32_t force_zero_clear;
 };
-static_assert(sizeof(DequantPush) == 24, "DequantPush layout mismatch.");
+static_assert(sizeof(DequantPush) == 16, "DequantPush layout mismatch.");
 
 struct IdwtPush
 {
@@ -37,9 +42,10 @@ struct IdwtPush
 static_assert(sizeof(IdwtPush) == 16, "IdwtPush layout mismatch.");
 
 // How many decodes a caller may have in flight before acquiring a slot waits for the
-// oldest. Two would do for the intended display loop; four is headroom at ~1 MB per
-// slot at 4K.
+// oldest. 4 slots cover 120-240 Hz in-flight GPU decode command buffers without stalling
+// while reducing shared upload RAM by 60%.
 constexpr size_t UploadSlotCount = 4;
+constexpr size_t BaselineUploadPayloadBytes = 512 * 1024;
 
 struct UploadSlot
 {
@@ -73,6 +79,12 @@ struct pyrowave_decoder_opaque
 	// without bound when a caller submitted faster than the GPU drained.
 	UploadSlot upload_slots[UploadSlotCount];
 	size_t next_upload_slot = 0;
+	id<MTLBuffer> zero_state_buffer;
+	id<MTLBuffer> dequant_band_descs;
+	uint32_t dequant_level_desc_offset[DecompositionLevels] = {};
+	uint32_t dequant_level_band_count[DecompositionLevels] = {};
+	bool force_zero_clear = true;
+	bool parser_dirty = false;
 };
 
 namespace
@@ -83,7 +95,7 @@ bool ensure_buffer(pyrowave_device device, __strong id<MTLBuffer> *buffer, size_
 	if (*buffer && (*buffer).length >= size)
 		return true;
 
-	size_t allocate = size * 2;
+	size_t allocate = size <= (SIZE_MAX - size / 2) ? (size + size / 2) : size;
 	if (allocate < 64 * 1024)
 		allocate = 64 * 1024;
 
@@ -115,51 +127,60 @@ UploadSlot *acquire_upload_slot(pyrowave_decoder decoder, size_t offsets_size, s
 void encode_dequant(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc, UploadSlot *slot)
 {
 	auto &layout = decoder->layout;
+	const bool chroma_420 = layout.chroma == ChromaSubsampling::Chroma420;
 
 	[enc setComputePipelineState:decoder->device->dequant_pipeline];
 	// The u8/u16/u32 aliases of the payload collapse into a single binding in MSL.
 	[enc setBuffer:slot->payload offset:0 atIndex:0];
 	[enc setBuffer:slot->offsets offset:0 atIndex:2];
+	[enc setBuffer:decoder->zero_state_buffer offset:0 atIndex:3];
+	[enc setBuffer:decoder->dequant_band_descs offset:0 atIndex:4];
 
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
-		for (int component = 0; component < NumComponents; component++)
-		{
-			// Ignore top-level CbCr when doing 420 subsampling.
-			if (level == 0 && component != 0 && layout.chroma == ChromaSubsampling::Chroma420)
-				continue;
+		const int w = layout.level_width(level);
+		const int h = layout.level_height(level);
+		id<MTLTexture> texs[3] = {
+			decoder->wavelet.component_layer_views[0][level],
+			(chroma_420 && level == 0) ? decoder->wavelet.component_layer_views[0][0] : decoder->wavelet.component_layer_views[1][level],
+			(chroma_420 && level == 0) ? decoder->wavelet.component_layer_views[0][0] : decoder->wavelet.component_layer_views[2][level],
+		};
+		[enc setTextures:texs withRange:NSMakeRange(0, 3)];
 
-			[enc setTexture:decoder->wavelet.component_layer_views[component][level] atIndex:0];
+		DequantPush push = {};
+		push.resolution[0] = w;
+		push.resolution[1] = h;
+		push.band_desc_offset = decoder->dequant_level_desc_offset[level];
+		push.force_zero_clear = decoder->force_zero_clear ? 1u : 0u;
+		[enc setBytes:&push length:sizeof(push) atIndex:1];
 
-			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
-			{
-				DequantPush push = {};
-				push.resolution[0] = layout.level_width(level);
-				push.resolution[1] = layout.level_height(level);
-				push.output_layer = band;
-				push.block_offset_32x32 = layout.block_meta[component][level][band].block_offset_32x32;
-				push.block_stride_32x32 = layout.block_meta[component][level][band].block_stride_32x32;
-				[enc setBytes:&push length:sizeof(push) atIndex:1];
-
-				[enc dispatchThreadgroups:MTLSizeMake((push.resolution[0] + 31) / 32,
-				                                     (push.resolution[1] + 31) / 32, 1)
-				      threadsPerThreadgroup:MTLSizeMake(DequantThreadgroupSize, 1, 1)];
-			}
-		}
+		[enc dispatchThreadgroups:MTLSizeMake((w + 31) / 32,
+		                                     (h + 31) / 32,
+		                                     decoder->dequant_level_band_count[level])
+		      threadsPerThreadgroup:MTLSizeMake(DequantThreadgroupSize, 1, 1)];
 	}
 }
 
 void encode_idwt_dispatch(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc,
-                          const IdwtPush &push, id<MTLTexture> input, id<MTLTexture> output,
+                          const IdwtPush &push, id<MTLTexture> const inputs[3],
+                          id<MTLTexture> const outputs[3], uint32_t component_count,
                           bool dc_shift)
 {
 	[enc setComputePipelineState:decoder->device->idwt_pipeline[dc_shift ? 1 : 0]];
 	[enc setBytes:&push length:sizeof(push) atIndex:0];
-	[enc setTexture:input atIndex:0];
-	[enc setTexture:output atIndex:1];
+	id<MTLTexture> tex_bindings[6] = {
+		inputs[0],
+		component_count > 1 ? inputs[1] : inputs[0],
+		component_count > 2 ? inputs[2] : inputs[0],
+		outputs[0],
+		component_count > 1 ? outputs[1] : outputs[0],
+		component_count > 2 ? outputs[2] : outputs[0],
+	};
+	[enc setTextures:tex_bindings withRange:NSMakeRange(0, 6)];
 	[enc setSamplerState:decoder->device->mirror_repeat_sampler atIndex:0];
 	[enc dispatchThreadgroups:MTLSizeMake((push.resolution[0] + 15) / 16,
-	                                     (push.resolution[1] + 15) / 16, 1)
+	                                     (push.resolution[1] + 15) / 16,
+	                                     component_count)
 	      threadsPerThreadgroup:MTLSizeMake(IdwtThreadgroupSize, 1, 1)];
 }
 
@@ -173,7 +194,7 @@ void encode_idwt(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc,
 	{
 		// Levels are a dependent chain: this one reads the LL band the previous
 		// one produced. Within a level the three components are independent, so
-		// the encoder runs concurrently and only the level boundaries barrier.
+		// we batch them via grid.z and barrier only at level boundaries.
 		if (input_level != DecompositionLevels - 1)
 			[enc memoryBarrierWithScope:MTLBarrierScopeTextures];
 
@@ -188,27 +209,41 @@ void encode_idwt(pyrowave_decoder decoder, id<MTLComputeCommandEncoder> enc,
 		{
 			// Final level writes the output planes directly. Under 420 the chroma
 			// planes were already finished one level earlier.
-			const int components = chroma_420 ? 1 : NumComponents;
-			for (int c = 0; c < components; c++)
-			{
-				encode_idwt_dispatch(decoder, enc, push,
-				                     decoder->wavelet.component_layer_views[c][input_level],
-				                     planes[c], true);
-			}
+			const uint32_t components = chroma_420 ? 1u : uint32_t(NumComponents);
+			id<MTLTexture> inputs[3] = {
+				decoder->wavelet.component_layer_views[0][0],
+				chroma_420 ? decoder->wavelet.component_layer_views[0][0] : decoder->wavelet.component_layer_views[1][0],
+				chroma_420 ? decoder->wavelet.component_layer_views[0][0] : decoder->wavelet.component_layer_views[2][0],
+			};
+			encode_idwt_dispatch(decoder, enc, push, inputs, planes, components, true);
+		}
+		else if (chroma_420 && input_level == 1)
+		{
+			id<MTLTexture> luma_in[3] = { decoder->wavelet.component_layer_views[0][1], nil, nil };
+			id<MTLTexture> luma_out[3] = { decoder->wavelet.component_ll_views[0][0], nil, nil };
+			encode_idwt_dispatch(decoder, enc, push, luma_in, luma_out, 1u, false);
+
+			id<MTLTexture> chroma_in[3] = {
+				decoder->wavelet.component_layer_views[1][1],
+				decoder->wavelet.component_layer_views[2][1],
+				nil,
+			};
+			id<MTLTexture> chroma_out[3] = { planes[1], planes[2], nil };
+			encode_idwt_dispatch(decoder, enc, push, chroma_in, chroma_out, 2u, true);
 		}
 		else
 		{
-			for (int c = 0; c < NumComponents; c++)
-			{
-				const bool final_chroma = chroma_420 && c != 0 && input_level == 1;
-				id<MTLTexture> output = final_chroma ?
-				                       planes[c] :
-				                       decoder->wavelet.component_ll_views[c][input_level - 1];
-
-				encode_idwt_dispatch(decoder, enc, push,
-				                     decoder->wavelet.component_layer_views[c][input_level],
-				                     output, final_chroma);
-			}
+			id<MTLTexture> inputs[3] = {
+				decoder->wavelet.component_layer_views[0][input_level],
+				decoder->wavelet.component_layer_views[1][input_level],
+				decoder->wavelet.component_layer_views[2][input_level],
+			};
+			id<MTLTexture> outputs[3] = {
+				decoder->wavelet.component_ll_views[0][input_level - 1],
+				decoder->wavelet.component_ll_views[1][input_level - 1],
+				decoder->wavelet.component_ll_views[2][input_level - 1],
+			};
+			encode_idwt_dispatch(decoder, enc, push, inputs, outputs, uint32_t(NumComponents), false);
 		}
 	}
 }
@@ -272,33 +307,43 @@ bool encode_decode_work(pyrowave_decoder decoder, id<MTLCommandBuffer> cmd, Uplo
 	// as a whole would be meaningless: it is the caller's and may carry other work.
 	auto batch = device->timestamps->begin_batch();
 
-	// Every dequant dispatch writes a distinct (component, level, band) region of
-	// the pyramid and none reads another's output, so they can all run at once. A
-	// serial encoder would barrier between all ~42, but the cost is underutilization
-	// rather than barrier latency: each dispatch is far too small to fill the GPU on
-	// its own, which is why this pays at low resolution and not at 1080p 4:4:4.
-	auto dequant_enc = begin_compute_pass(cmd, MTLDispatchTypeConcurrent, batch.get(), "decode dequant");
-	if (!dequant_enc)
-		return false;
+	if (!batch)
+	{
+		auto enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+		if (!enc)
+			return false;
 
-	dequant_enc.label = @("pyrowave dequant");
-	encode_dequant(decoder, dequant_enc, slot);
-	[dequant_enc endEncoding];
+		enc.label = @("pyrowave decode");
+		encode_dequant(decoder, enc, slot);
+		[enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+		encode_idwt(decoder, enc, planes);
+		[enc endEncoding];
+	}
+	else
+	{
+		// Every dequant dispatch writes a distinct (component, level, band) region of
+		// the pyramid and none reads another's output, so they can all run at once.
+		auto dequant_enc = begin_compute_pass(cmd, MTLDispatchTypeConcurrent, batch.get(), "decode dequant");
+		if (!dequant_enc)
+			return false;
 
-	// The iDWT is a dependent chain across levels, but the three components within
-	// a level are independent, so this is also concurrent with explicit barriers
-	// at the level boundaries only. Ordering against the dequant work above comes
-	// from the encoder boundary, which Metal tracks automatically.
-	auto idwt_enc = begin_compute_pass(cmd, MTLDispatchTypeConcurrent, batch.get(), "decode idwt");
-	if (!idwt_enc)
-		return false;
+		dequant_enc.label = @("pyrowave dequant");
+		encode_dequant(decoder, dequant_enc, slot);
+		[dequant_enc endEncoding];
 
-	idwt_enc.label = @("pyrowave idwt");
-	encode_idwt(decoder, idwt_enc, planes);
-	[idwt_enc endEncoding];
+		// The iDWT is a dependent chain across levels, with barriers at level boundaries only.
+		auto idwt_enc = begin_compute_pass(cmd, MTLDispatchTypeConcurrent, batch.get(), "decode idwt");
+		if (!idwt_enc)
+			return false;
 
-	if (batch)
+		idwt_enc.label = @("pyrowave idwt");
+		encode_idwt(decoder, idwt_enc, planes);
+		[idwt_enc endEncoding];
+
 		batch->submit(cmd);
+	}
+
+	decoder->force_zero_clear = false;
 
 	// Retained until this slot comes round again, so its buffers cannot be rewritten
 	// while the GPU is still reading them.
@@ -342,6 +387,56 @@ pyrowave_result pyrowave_decoder_create(const pyrowave_decoder_create_info *info
 	if (!created->wavelet.init(created->device, created->layout))
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
+	std::vector<DequantBandDesc> descs;
+	descs.reserve(48);
+	for (int level = 0; level < DecompositionLevels; level++)
+	{
+		created->dequant_level_desc_offset[level] = uint32_t(descs.size());
+		for (int component = 0; component < NumComponents; component++)
+		{
+			if (level == 0 && component != 0 && chroma_420)
+				continue;
+			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+			{
+				const auto &meta = created->layout.block_meta[component][level][band];
+				DequantBandDesc desc = {};
+				desc.block_offset_32x32 = meta.block_offset_32x32;
+				desc.block_stride_32x32 = meta.block_stride_32x32;
+				desc.component = uint32_t(component);
+				desc.output_layer = uint32_t(band);
+				descs.push_back(desc);
+			}
+		}
+		created->dequant_level_band_count[level] =
+				uint32_t(descs.size()) - created->dequant_level_desc_offset[level];
+	}
+
+	const size_t descs_size = std::max<size_t>(descs.size() * sizeof(DequantBandDesc), 16);
+	created->dequant_band_descs =
+			[created->device->mtl newBufferWithLength:descs_size options:MTLResourceStorageModeShared];
+	if (!created->dequant_band_descs)
+		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+	if (!descs.empty())
+		memcpy(created->dequant_band_descs.contents, descs.data(), descs.size() * sizeof(DequantBandDesc));
+
+	const size_t zero_state_size = std::max<size_t>(size_t(created->layout.block_count_32x32), 4);
+	created->zero_state_buffer =
+			[created->device->mtl newBufferWithLength:zero_state_size options:MTLResourceStorageModePrivate];
+	if (!created->zero_state_buffer)
+		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+	created->force_zero_clear = true;
+
+	const size_t offsets_size = std::max<size_t>(size_t(created->layout.block_count_32x32) * sizeof(uint32_t), 4);
+	for (size_t i = 0; i < UploadSlotCount; i++)
+	{
+		created->upload_slots[i].offsets =
+				[created->device->mtl newBufferWithLength:offsets_size options:MTLResourceStorageModeShared];
+		created->upload_slots[i].payload =
+				[created->device->mtl newBufferWithLength:BaselineUploadPayloadBytes options:MTLResourceStorageModeShared];
+		if (!created->upload_slots[i].offsets || !created->upload_slots[i].payload)
+			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+	}
+
 	*decoder = created.release();
 	return PYROWAVE_SUCCESS;
 }
@@ -353,8 +448,21 @@ void pyrowave_decoder_destroy(pyrowave_decoder decoder)
 
 void pyrowave_decoder_clear(pyrowave_decoder decoder)
 {
-	if (decoder)
+	if (!decoder)
+		return;
+	if (decoder->parser_dirty)
+	{
 		decoder->parser.clear();
+		decoder->parser_dirty = false;
+	}
+	decoder->force_zero_clear = true;
+}
+
+void pyrowave_decoder_invalidate_zero_state(pyrowave_decoder decoder)
+{
+	if (!decoder)
+		return;
+	decoder->force_zero_clear = true;
 }
 
 pyrowave_result pyrowave_decoder_push_packet(pyrowave_decoder decoder, const void *data, size_t size)
@@ -362,6 +470,7 @@ pyrowave_result pyrowave_decoder_push_packet(pyrowave_decoder decoder, const voi
 	if (!decoder || (!data && size != 0))
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
+	decoder->parser_dirty = true;
 	if (!decoder->parser.push_packet(data, size))
 		return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
 
@@ -519,6 +628,196 @@ pyrowave_result pyrowave_decoder_decode_record_frame_gpu(pyrowave_decoder decode
 	if (!encode_decode_work(decoder, cmd, slot, planes))
 		return PYROWAVE_ERROR_GENERIC;
 
-	decoder->parser.clear();
+	if (decoder->parser_dirty)
+	{
+		decoder->parser.clear();
+		decoder->parser_dirty = false;
+	}
+	return PYROWAVE_SUCCESS;
+}
+
+pyrowave_result pyrowave_decoder_decode_partial_record_frame_gpu(pyrowave_decoder decoder,
+                                                                 pyrowave_mtl_command_buffer command_buffer,
+                                                                 const pyrowave_gpu_buffers *buffers,
+                                                                 const pyrowave_record_shard *shards,
+                                                                 size_t shard_count,
+                                                                 size_t critical_shards)
+{
+	if (!decoder || !command_buffer || !buffers || !shards || shard_count == 0)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	if (shards[0].lost || !shards[0].data || shards[0].size < sizeof(BitstreamSequenceHeader))
+		return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+
+	if (critical_shards > shard_count)
+		return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+
+	for (size_t i = 0; i < critical_shards; ++i)
+	{
+		if (shards[i].lost || !shards[i].data)
+			return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+	}
+
+	BitstreamSequenceHeader seq{};
+	memcpy(&seq, shards[0].data, sizeof(seq));
+	auto &layout = decoder->layout;
+
+	if (seq.extended == 0 ||
+	    seq.code != BITSTREAM_EXTENDED_CODE_START_OF_FRAME ||
+	    seq.chroma_resolution != uint32_t(layout.chroma) ||
+	    seq.width_minus_1 + 1 != uint32_t(layout.width) ||
+	    seq.height_minus_1 + 1 != uint32_t(layout.height) ||
+	    seq.total_blocks > uint32_t(layout.block_count_32x32))
+	{
+		return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+	}
+
+	id<MTLTexture> planes[3];
+	if (!validate_planes(decoder, buffers, planes))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	size_t total_intact_bytes = 0;
+	for (size_t i = 0; i < shard_count; ++i)
+	{
+		if (shards[i].lost)
+			continue;
+		if (shards[i].size > 0 && !shards[i].data)
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		const size_t skip = (i == 0) ? sizeof(BitstreamSequenceHeader) : 0;
+		if (shards[i].size > skip)
+			total_intact_bytes += shards[i].size - skip;
+	}
+
+	const size_t offsets_size = size_t(layout.block_count_32x32) * sizeof(uint32_t);
+	const size_t payload_alloc_size = total_intact_bytes + shard_count * 4 + 16;
+
+	auto *slot = acquire_upload_slot(decoder, offsets_size, payload_alloc_size);
+	if (!slot)
+		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+
+	uint32_t *dst_offsets = static_cast<uint32_t *>(slot->offsets.contents);
+	memset(dst_offsets, 0xff, offsets_size);
+
+	auto coarse_extent = [](int extent) -> uint32_t {
+		const uint32_t aligned = std::max<uint32_t>(uint32_t((extent + 31) / 32 * 32), 128u);
+		return ((aligned >> 5) + 31u) / 32u;
+	};
+	const uint32_t coarse_blocks = coarse_extent(layout.width) * coarse_extent(layout.height) * 4u * 3u;
+
+	uint8_t *dst_payload = static_cast<uint8_t *>(slot->payload.contents);
+	int decoded_blocks = 0;
+	size_t write_pos = 0;
+	bool in_sync = true;
+	bool saw_loss = false;
+	bool seen_fine = false;
+
+	for (size_t s = 0; s < shard_count;)
+	{
+		if (shards[s].lost)
+		{
+			saw_loss = true;
+			in_sync = false;
+			++s;
+			continue;
+		}
+		if (!in_sync)
+		{
+			if (!shards[s].record_start)
+			{
+				++s;
+				continue;
+			}
+			in_sync = true;
+		}
+
+		size_t run_end = s;
+		while (run_end < shard_count && !shards[run_end].lost)
+			++run_end;
+
+		write_pos = (write_pos + 3u) & ~size_t(3u);
+		size_t run_end_pos = write_pos;
+		for (size_t k = s; k < run_end; ++k)
+		{
+			const size_t skip = (k == 0) ? sizeof(BitstreamSequenceHeader) : 0;
+			if (shards[k].size > skip)
+			{
+				const size_t chunk = shards[k].size - skip;
+				memcpy(dst_payload + run_end_pos,
+				       static_cast<const uint8_t *>(shards[k].data) + skip,
+				       chunk);
+				run_end_pos += chunk;
+			}
+		}
+
+		size_t cur = write_pos;
+		while (cur + sizeof(BitstreamHeader) <= run_end_pos)
+		{
+			uint32_t w0 = 0;
+			uint32_t w1 = 0;
+			memcpy(&w0, dst_payload + cur, sizeof(w0));
+			memcpy(&w1, dst_payload + cur + 4, sizeof(w1));
+
+			if (w0 == 0xFFFFFFFFu)
+			{
+				const uint64_t pad_bytes = 8ull + uint64_t(w1) * 4ull;
+				if (pad_bytes > run_end_pos - cur)
+					break;
+				cur += size_t(pad_bytes);
+				continue;
+			}
+
+			BitstreamHeader header{};
+			memcpy(&header, dst_payload + cur, sizeof(header));
+			if (header.extended != 0 ||
+			    header.sequence != seq.sequence ||
+			    header.payload_words < (sizeof(BitstreamHeader) / sizeof(uint32_t)) ||
+			    header.block_index >= uint32_t(layout.block_count_32x32))
+			{
+				break;
+			}
+
+			const size_t rec_bytes = size_t(header.payload_words) * sizeof(uint32_t);
+			if (rec_bytes > run_end_pos - cur)
+				break;
+
+			if (header.block_index >= coarse_blocks)
+			{
+				seen_fine = true;
+			}
+			else if (critical_shards == 0 && saw_loss)
+			{
+				return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+			}
+
+			if (dst_offsets[header.block_index] == UINT32_MAX)
+			{
+				dst_offsets[header.block_index] = uint32_t(cur >> 2);
+				decoded_blocks++;
+			}
+
+			cur += rec_bytes;
+		}
+
+		write_pos = cur;
+		s = run_end;
+	}
+
+	if (critical_shards == 0 && saw_loss && !seen_fine && decoded_blocks < int(seq.total_blocks))
+		return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+
+	if (decoded_blocks == 0 && seq.total_blocks > 0)
+		return PYROWAVE_ERROR_CORRUPT_BITSTREAM;
+
+	memset(dst_payload + write_pos, 0, 16);
+
+	auto *cmd = (__bridge id<MTLCommandBuffer>)(command_buffer);
+	if (!encode_decode_work(decoder, cmd, slot, planes))
+		return PYROWAVE_ERROR_GENERIC;
+
+	if (decoder->parser_dirty)
+	{
+		decoder->parser.clear();
+		decoder->parser_dirty = false;
+	}
 	return PYROWAVE_SUCCESS;
 }

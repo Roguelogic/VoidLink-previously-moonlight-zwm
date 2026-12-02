@@ -15,6 +15,7 @@
 @implementation MetalViewController {
     FrameQueue *_frameQueue;
     float _framerate;
+    FramePacingMode _framePacingMode;
     TemporarySettings* _currentSettings;
     MetalView *_metalView;
     MetalVideoRenderer *_renderer;
@@ -32,6 +33,7 @@
         _bounds = bounds;
         _frameQueue = [FrameQueue sharedInstance];
         _framerate = framerate;
+        _framePacingMode = (FramePacingMode)[settings.framePacingMode integerValue];
         _currentSettings = settings;
         _metricsHandler = metricsHandler;
         _pauseCondition = [[NSCondition alloc] init];
@@ -66,22 +68,19 @@
     view.metalLayer.device = device;
 
     // Determine supported pixel format before initializing renderer
-    // Use TARGET_OS_SIMULATOR to detect simulator environment
     MTLPixelFormat pixelFormat;
-#if TARGET_OS_SIMULATOR
-    // iOS Simulator doesn't support BGRA10_XR
-    pixelFormat = MTLPixelFormatBGRA8Unorm;
-    Log(LOG_W, @"Running on iOS Simulator, using BGRA8Unorm pixel format");
-#else
-    // On real devices, check if we should enable HDR
     if (_currentSettings.enableHdr) {
-        pixelFormat = MTLPixelFormatBGRA10_XR;
-        Log(LOG_I, @"HDR enabled, using BGRA10_XR pixel format");
+        if ([MetalVideoRenderer supportsBGRA10XRForDevice:device]) {
+            pixelFormat = MTLPixelFormatBGRA10_XR;
+            Log(LOG_I, @"HDR enabled, using BGRA10_XR pixel format");
+        } else {
+            pixelFormat = MTLPixelFormatRGBA16Float;
+            Log(LOG_I, @"HDR enabled, BGRA10_XR unavailable, using RGBA16Float pixel format");
+        }
     } else {
         pixelFormat = MTLPixelFormatBGRA8Unorm;
         Log(LOG_I, @"HDR disabled, using BGRA8Unorm pixel format");
     }
-#endif
 
     // Initialize the renderer.
     MetalVideoRenderer *renderer = [[MetalVideoRenderer alloc] initWithMetalDevice:device
@@ -95,9 +94,13 @@
     Log(LOG_I, @"[MetalViewController] viewDidLoad, created renderer: %@", renderer);
 
     // Initialize the renderer-dependent view properties.
-    FramePacingMode framePacingMode = (FramePacingMode)[_currentSettings.framePacingMode integerValue];
     view.metalLayer.pixelFormat = renderer.colorPixelFormat;
-    view.metalLayer.maximumDrawableCount = (framePacingMode == FramePacingModeOff) ? 2 : 3;
+    view.metalLayer.maximumDrawableCount = (_framePacingMode == FramePacingModeOff) ? 2 : 3;
+    CGColorSpaceRef initialColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
+    if (initialColorSpace) {
+        view.metalLayer.colorspace = initialColorSpace;
+        CGColorSpaceRelease(initialColorSpace);
+    }
 
     // We need a no-op displaylink timer or iOS can decide to run at 60fps
     // The overhead from this should be minimal.
@@ -165,22 +168,48 @@
     if (!renderer) {
         return;
     }
+    if (_isShuttingDown || [NSThread currentThread].isCancelled || renderer.isStopping) {
+        // When paused or shutting down, release the in-flight slot and let waitToRenderTo: park.
+        [renderer releaseFrameSlot];
+        return;
+    }
+
     // waitToRenderTo: already waited on [_frameQueue waitForEnqueue], so dequeue immediately without polling.
     Frame *frame = [_frameQueue dequeue];
-
-    if (!renderer.isStopping) {
-        // Only render if not paused
-        if (frame) {
-            //if (@available(iOS 13.0, *)) {
-                [renderer renderFrame:frame toLayer:layer];
-            //}
-        } else {
-            [renderer releaseFrameSlot];
-        }
-    } else {
-        // When paused, release the in-flight slot and let waitToRenderTo: park on _pauseCondition.
+    if (!frame) {
         [renderer releaseFrameSlot];
+        return;
     }
+
+    if (_framePacingMode == FramePacingModeOff || _frameQueue.latestFrameOnly) {
+        while (!renderer.isStopping && !_isShuttingDown && ![NSThread currentThread].isCancelled) {
+            Frame *newer = [_frameQueue dequeue];
+            if (!newer) {
+                break;
+            }
+            if (frame.releaseBlock) {
+                frame.releaseBlock();
+                frame.releaseBlock = nil;
+            }
+            frame.metalPlanes = nil;
+            frame.metalReadyEvent = nil;
+            frame.metalReadyValue = 0;
+            frame = newer;
+        }
+        if (renderer.isStopping || _isShuttingDown || [NSThread currentThread].isCancelled) {
+            if (frame.releaseBlock) {
+                frame.releaseBlock();
+                frame.releaseBlock = nil;
+            }
+            frame.metalPlanes = nil;
+            frame = nil;
+            [renderer releaseFrameSlot];
+            return;
+        }
+    }
+
+    [renderer renderFrame:frame toLayer:layer];
+    frame = nil;
 }
 
 - (void)drawableResize:(CGSize)size {

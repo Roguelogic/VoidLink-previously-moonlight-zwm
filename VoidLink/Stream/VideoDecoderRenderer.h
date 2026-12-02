@@ -66,6 +66,9 @@ typedef void (*VLDecodeBufferFreeBlock)(void *refCon, void *doomedMemoryBlock, s
                           decodeUnit:(PDECODE_UNIT)du
                      decodeStartTime:(CFTimeInterval)decodeStartTime;
 
+- (int)submitPartialPyroWaveDecodeUnit:(PDECODE_UNIT)du
+                       decodeStartTime:(CFTimeInterval)decodeStartTime;
+
 - (OSStatus)decodeFrameWithSampleBuffer:(CMSampleBufferRef)sampleBuffer
                             frameNumber:(int)frameNumber
                               frameType:(int)frameType

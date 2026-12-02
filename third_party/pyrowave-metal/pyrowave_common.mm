@@ -336,14 +336,15 @@ id<MTLBlitCommandEncoder> begin_blit_pass(id<MTLCommandBuffer> cmd, TimestampBat
 bool WaveletPyramid::init(pyrowave_device device, const BlockLayout &layout)
 {
 	const MTLPixelFormat format = wavelet_format(device->precision);
+	const bool chroma_420 = layout.chroma == ChromaSubsampling::Chroma420;
 
 	MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
 	desc.textureType = MTLTextureType2DArray;
 	desc.pixelFormat = format;
 	desc.width = layout.aligned_width / 2;
 	desc.height = layout.aligned_height / 2;
-	desc.arrayLength = NumFrequencyBandsPerLevel * NumComponents;
-	desc.mipmapLevelCount = DecompositionLevels;
+	desc.arrayLength = chroma_420 ? NumFrequencyBandsPerLevel : (NumFrequencyBandsPerLevel * NumComponents);
+	desc.mipmapLevelCount = chroma_420 ? 1 : DecompositionLevels;
 	// PixelFormatView is required to take the per component/per level views below.
 	desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
 	             MTLTextureUsagePixelFormatView;
@@ -358,21 +359,52 @@ bool WaveletPyramid::init(pyrowave_device device, const BlockLayout &layout)
 
 	texture.label = @"pyrowave-wavelet";
 
+	if (chroma_420)
+	{
+		MTLTextureDescriptor *coarse_desc = [MTLTextureDescriptor new];
+		coarse_desc.textureType = MTLTextureType2DArray;
+		coarse_desc.pixelFormat = format;
+		coarse_desc.width = std::max<NSUInteger>(1, (layout.aligned_width / 2) >> 1);
+		coarse_desc.height = std::max<NSUInteger>(1, (layout.aligned_height / 2) >> 1);
+		coarse_desc.arrayLength = NumFrequencyBandsPerLevel * NumComponents;
+		coarse_desc.mipmapLevelCount = DecompositionLevels - 1;
+		coarse_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		                    MTLTextureUsagePixelFormatView;
+		coarse_desc.storageMode = MTLStorageModePrivate;
+
+		coarse_texture = [device->mtl newTextureWithDescriptor:coarse_desc];
+		if (!coarse_texture)
+		{
+			device->log("Failed to allocate coarse wavelet texture.");
+			return false;
+		}
+
+		coarse_texture.label = @"pyrowave-wavelet-coarse";
+	}
+	else
+	{
+		coarse_texture = nil;
+	}
+
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
-		for (int component = 0; component < NumComponents; component++)
+		const int components = (chroma_420 && level == 0) ? 1 : NumComponents;
+		id<MTLTexture> backing = (chroma_420 && level > 0) ? coarse_texture : texture;
+		const NSUInteger mip = (chroma_420 && level > 0) ? NSUInteger(level - 1) : NSUInteger(level);
+
+		for (int component = 0; component < components; component++)
 		{
 			component_layer_views[component][level] =
-					[texture newTextureViewWithPixelFormat:format
+					[backing newTextureViewWithPixelFormat:format
 					                          textureType:MTLTextureType2DArray
-					                               levels:NSMakeRange(level, 1)
+					                               levels:NSMakeRange(mip, 1)
 					                               slices:NSMakeRange(NumFrequencyBandsPerLevel * component,
 					                                                  NumFrequencyBandsPerLevel)];
 
 			component_ll_views[component][level] =
-					[texture newTextureViewWithPixelFormat:format
+					[backing newTextureViewWithPixelFormat:format
 					                          textureType:MTLTextureType2D
-					                               levels:NSMakeRange(level, 1)
+					                               levels:NSMakeRange(mip, 1)
 					                               slices:NSMakeRange(NumFrequencyBandsPerLevel * component, 1)];
 
 			if (!component_layer_views[component][level] || !component_ll_views[component][level])
@@ -477,8 +509,12 @@ pyrowave_result pyrowave_device_create(const pyrowave_device_create_info *info, 
 		created->precision = requested_precision();
 		created->timestamps = std::make_shared<DeviceTimestamps>(mtl);
 
+		std::string dequant_source =
+				created->precision == 2 ?
+				std::string("#define DEQUANT_OUT_T float\n") + wavelet_dequant_msl_source :
+				std::string("#define DEQUANT_OUT_T half\n") + wavelet_dequant_msl_source;
 		id<MTLLibrary> dequant_library =
-				compile_library(created.get(), wavelet_dequant_msl_source, "wavelet_dequant");
+				compile_library(created.get(), dequant_source.c_str(), "wavelet_dequant");
 
 		char idwt_label[32];
 		snprintf(idwt_label, sizeof(idwt_label), "idwt (precision %d)", created->precision);
@@ -497,13 +533,23 @@ pyrowave_result pyrowave_device_create(const pyrowave_device_create_info *info, 
 		created->dequant_pipeline = create_pipeline(created.get(), dequant_library,
 		                                           "pyrowave_wavelet_dequant", DequantThreadgroupSize);
 
-		for (int i = 0; i < 2 && created->dequant_pipeline; i++)
+		if (created->precision == 1)
 		{
-			created->idwt_pipeline[i] = create_pipeline_bool_constant(created.get(), idwt_library,
-			                                                         "pyrowave_idwt", IdwtThreadgroupSize,
-			                                                         0, i != 0);
-			if (!created->idwt_pipeline[i])
-				break;
+			created->idwt_pipeline[0] = create_pipeline(created.get(), idwt_library,
+			                                           "pyrowave_idwt", IdwtThreadgroupSize);
+			created->idwt_pipeline[1] = create_pipeline(created.get(), idwt_library,
+			                                           "pyrowave_idwt_output", IdwtThreadgroupSize);
+		}
+		else
+		{
+			for (int i = 0; i < 2 && created->dequant_pipeline; i++)
+			{
+				created->idwt_pipeline[i] = create_pipeline_bool_constant(created.get(), idwt_library,
+				                                                         "pyrowave_idwt", IdwtThreadgroupSize,
+				                                                         0, i != 0);
+				if (!created->idwt_pipeline[i])
+					break;
+			}
 		}
 
 		if (!created->dequant_pipeline || !created->idwt_pipeline[0] || !created->idwt_pipeline[1])

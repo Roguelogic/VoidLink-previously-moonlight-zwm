@@ -116,6 +116,12 @@ void BitstreamParser::clear()
 
 bool BitstreamParser::decode_packet(const BitstreamHeader *header)
 {
+	if (sizeof(*header) / sizeof(uint32_t) > header->payload_words)
+	{
+		PYROWAVE_LOGE("payload_words is not large enough.\n");
+		return false;
+	}
+
 	auto &offset = dequant_offset_buffer_cpu[header->block_index];
 	if (offset == UINT32_MAX)
 	{
@@ -128,12 +134,6 @@ bool BitstreamParser::decode_packet(const BitstreamHeader *header)
 	}
 
 	auto *payload_words = reinterpret_cast<const uint32_t *>(header);
-
-	if (sizeof(*header) / sizeof(uint32_t) > header->payload_words)
-	{
-		PYROWAVE_LOGE("payload_words is not large enough.\n");
-		return false;
-	}
 
 	payload_data_cpu.insert(
 			payload_data_cpu.end(),
@@ -202,6 +202,13 @@ bool BitstreamParser::push_packet(const void *data_, size_t size)
 		}
 
 		size_t packet_size = header->payload_words * sizeof(uint32_t);
+
+		if (header->payload_words < sizeof(*header) / sizeof(uint32_t))
+		{
+			PYROWAVE_LOGE("payload_words (%u) is smaller than the block header.\n",
+			              unsigned(header->payload_words));
+			return false;
+		}
 
 		if (packet_size > size)
 		{

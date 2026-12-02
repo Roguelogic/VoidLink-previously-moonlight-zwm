@@ -22,9 +22,12 @@
 #import "Plot.h"
 #import "PlatformThreads.h"
 #import "MetalViewController.h"
+#import "MetalVideoRenderer.h"
 #import "PyroWaveDecoder.h"
 #import "ImGuiPlots.h"
 #import "VoidLink-Swift.h"
+
+#include <pyrowave_metal.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/cbs.h>
@@ -748,7 +751,9 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     }
 
     if (isPyrowave) {
-        _pyrowaveDecoder = [[PyroWaveDecoder alloc] initWithDevice:MTLCreateSystemDefaultDevice()
+        id<MTLDevice> metalDevice = MTLCreateSystemDefaultDevice();
+        _pyrowaveDecoder = [[PyroWaveDecoder alloc] initWithDevice:metalDevice
+                                                      commandQueue:nil
                                                              width:videoWidth
                                                             height:videoHeight
                                                          chroma444:(videoFormat & VIDEO_FORMAT_MASK_YUV444) != 0
@@ -1655,40 +1660,19 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 }
 
-- (int)submitPyroWaveBuffer:(const unsigned char *)data
-                      length:(int)length
-                  decodeUnit:(PDECODE_UNIT)du
-             decodeStartTime:(CFTimeInterval)decodeStartTime
+- (void)enqueueDecodedPyroWavePlanes:(NSArray<id<MTLTexture>> *)planes
+                          decodeUnit:(PDECODE_UNIT)du
+                          readyEvent:(id<MTLSharedEvent>)readyEvent
+                          readyValue:(uint64_t)readyValue
+                        releaseBlock:(void (^)(void))releaseBlock
 {
-    id<MTLSharedEvent> readyEvent = nil;
-    uint64_t readyValue = 0;
-    void (^releaseBlock)(void) = nil;
-    NSArray<id<MTLTexture>> *planes = nil;
-    if (_pyrowaveDecoder && length > 0) {
-        __weak VideoDecoderRenderer *weakSelf = self;
-        planes = [_pyrowaveDecoder decodeFrameData:data
-                                             length:(size_t)length
-                                         readyEvent:&readyEvent
-                                         readyValue:&readyValue
-                                  completionHandler:^(BOOL ok) {
-            VideoDecoderRenderer *strongSelf = weakSelf;
-            if (!ok || !strongSelf || strongSelf->_appInBackground) {
-                return;
-            }
-            PlotMetrics decodeMetrics = {};
-            [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_DECODE value:(CACurrentMediaTime() - decodeStartTime) * 1000.0 plotMetrics:&decodeMetrics];
-            [strongSelf safeCopyMetricsTo:&strongSelf->_decodeMetrics from:&decodeMetrics];
-        }
-                                       releaseBlock:&releaseBlock];
-    }
-
     if (!planes) {
-        return DR_OK;
+        return;
     }
 
     BOOL is10Bit = (_videoFormat & VIDEO_FORMAT_MASK_10BIT) != 0;
     BOOL is444 = (_videoFormat & VIDEO_FORMAT_MASK_YUV444) != 0;
-    BOOL isHdr = du->hdrActive || is10Bit;
+    BOOL isHdr = du->hdrActive;
     int colorSpace = isHdr ? COLORSPACE_REC_2020 : COLORSPACE_REC_709;
     // shortcut: macOS ScreenCaptureKit 4:4:4 ('xf44') is always full range; add wire range negotiation if pairing with limited-range non-Apple 4:4:4 hosts
     BOOL fullRange = is444 ? YES : (is10Bit ? NO : _fullRange);
@@ -1709,7 +1693,102 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     frame.metalReadyEvent = readyEvent;
     frame.metalReadyValue = readyValue;
 
-    [self _enqueueDecodedFrame:frame recordDecodeTime:NO decodeStartTime:decodeStartTime];
+    [self _enqueueDecodedFrame:frame recordDecodeTime:NO decodeStartTime:0];
+}
+
+- (void (^)(BOOL ok))pyroWaveCompletionHandlerWithStartTime:(CFTimeInterval)decodeStartTime
+{
+    __weak VideoDecoderRenderer *weakSelf = self;
+    return ^(BOOL ok) {
+        VideoDecoderRenderer *strongSelf = weakSelf;
+        if (!ok || !strongSelf || strongSelf->_appInBackground) {
+            return;
+        }
+        PlotMetrics decodeMetrics = {};
+        [[ImGuiPlots sharedInstance] observeFloatReturnMetrics:PLOT_DECODE value:(CACurrentMediaTime() - decodeStartTime) * 1000.0 plotMetrics:&decodeMetrics];
+        [strongSelf safeCopyMetricsTo:&strongSelf->_decodeMetrics from:&decodeMetrics];
+    };
+}
+
+- (int)submitPyroWaveBuffer:(const unsigned char *)data
+                      length:(int)length
+                  decodeUnit:(PDECODE_UNIT)du
+             decodeStartTime:(CFTimeInterval)decodeStartTime
+{
+    id<MTLSharedEvent> readyEvent = nil;
+    uint64_t readyValue = 0;
+    void (^releaseBlock)(void) = nil;
+    NSArray<id<MTLTexture>> *planes = nil;
+    if (_pyrowaveDecoder && length > 0) {
+        planes = [_pyrowaveDecoder decodeFrameData:data
+                                             length:(size_t)length
+                                         readyEvent:&readyEvent
+                                         readyValue:&readyValue
+                                  completionHandler:[self pyroWaveCompletionHandlerWithStartTime:decodeStartTime]
+                                       releaseBlock:&releaseBlock];
+    }
+
+    [self enqueueDecodedPyroWavePlanes:planes
+                            decodeUnit:du
+                            readyEvent:readyEvent
+                            readyValue:readyValue
+                          releaseBlock:releaseBlock];
+    return DR_OK;
+}
+
+- (int)submitPartialPyroWaveDecodeUnit:(PDECODE_UNIT)du
+                       decodeStartTime:(CFTimeInterval)decodeStartTime
+{
+    if ((_videoFormat & VIDEO_FORMAT_MASK_PYROWAVE) == 0 || !_pyrowaveDecoder || !du || !du->bufferList) {
+        return DR_OK;
+    }
+
+    size_t shardCount = 0;
+    for (PLENTRY entry = du->bufferList; entry != NULL; entry = entry->next) {
+        shardCount++;
+    }
+    if (shardCount == 0) {
+        return DR_OK;
+    }
+
+    pyrowave_record_shard stackShards[2048];
+    pyrowave_record_shard *shards = stackShards;
+    if (shardCount > (sizeof(stackShards) / sizeof(stackShards[0]))) {
+        shards = (pyrowave_record_shard *)malloc(shardCount * sizeof(pyrowave_record_shard));
+        if (!shards) {
+            return DR_OK;
+        }
+    }
+
+    size_t idx = 0;
+    for (PLENTRY entry = du->bufferList; entry != NULL; entry = entry->next, idx++) {
+        BOOL isLost = (entry->bufferType == BUFFER_TYPE_LOST);
+        shards[idx].data = isLost ? NULL : entry->data;
+        shards[idx].size = isLost ? 0 : (size_t)(entry->length > 0 ? entry->length : 0);
+        shards[idx].lost = isLost;
+        shards[idx].record_start = (entry->bufferType == BUFFER_TYPE_RECORD_START);
+    }
+
+    id<MTLSharedEvent> readyEvent = nil;
+    uint64_t readyValue = 0;
+    void (^releaseBlock)(void) = nil;
+    NSArray<id<MTLTexture>> *planes = [_pyrowaveDecoder decodePartialFrameShards:shards
+                                                                      shardCount:shardCount
+                                                                  criticalShards:(size_t)du->pyrowaveCriticalPackets
+                                                                      readyEvent:&readyEvent
+                                                                      readyValue:&readyValue
+                                                               completionHandler:[self pyroWaveCompletionHandlerWithStartTime:decodeStartTime]
+                                                                    releaseBlock:&releaseBlock];
+
+    if (shards != stackShards) {
+        free(shards);
+    }
+
+    [self enqueueDecodedPyroWavePlanes:planes
+                            decodeUnit:du
+                            readyEvent:readyEvent
+                            readyValue:readyValue
+                          releaseBlock:releaseBlock];
     return DR_OK;
 }
 
@@ -1773,7 +1852,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                decodeStartTime:(CFTimeInterval)decodeStartTime
 {
     if (_videoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
-        if (bufferType != BUFFER_TYPE_PICDATA) {
+        if (bufferType != BUFFER_TYPE_PICDATA && bufferType != BUFFER_TYPE_RECORD_START) {
             // Non-PICDATA buffers are not owned by us.
             return DR_OK;
         }

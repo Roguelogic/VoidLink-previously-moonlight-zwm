@@ -23,6 +23,7 @@
 @property (nonatomic) id<CAMetalDrawable> _Nullable nextDrawable;
 @property (atomic) BOOL isStopping;
 @property (nonatomic) BOOL hdrEnabled;
+@property (nonatomic, readonly, nullable) id<MTLCommandQueue> commandQueue;
 @property (nonatomic, readonly, nonnull) dispatch_semaphore_t inFlightSemaphore;
 
 - (instancetype _Nonnull )initWithMetalDevice:(id<MTLDevice>_Nonnull)device drawablePixelFormat:(MTLPixelFormat)drawablePixelFormat settings:(TemporarySettings* _Nonnull )currentSettings;
@@ -35,5 +36,7 @@
 - (void)shutdown;
 
 + (NSString *_Nullable)currentColorSpace;
++ (nullable id<MTLCommandQueue>)activeCommandQueue;
++ (BOOL)supportsBGRA10XRForDevice:(nullable id<MTLDevice>)device;
 
 @end

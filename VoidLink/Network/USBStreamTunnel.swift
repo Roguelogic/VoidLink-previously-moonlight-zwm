@@ -537,7 +537,7 @@ import UIKit
 
 @objc final class USBStreamVideoChannel: NSObject {
     private static let maxReadChunkBytes = 512 * 1024
-    private static let maxQueuedBytes = 4 * 1024 * 1024
+    private static let maxQueuedBytes = 3 * 1024 * 1024
 
     private let connection: NWConnection
     private let queue: DispatchQueue

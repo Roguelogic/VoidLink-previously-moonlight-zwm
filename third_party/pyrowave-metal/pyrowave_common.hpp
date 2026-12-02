@@ -166,8 +166,11 @@ id<MTLBlitCommandEncoder> begin_blit_pass(id<MTLCommandBuffer> cmd, TimestampBat
 // shared verbatim.
 struct WaveletPyramid
 {
-	// 2D array, NumFrequencyBandsPerLevel * NumComponents layers, DecompositionLevels mips.
+	// 2D array, NumFrequencyBandsPerLevel * NumComponents layers, DecompositionLevels mips
+	// (or for Chroma420: mip 0 only in `texture` with NumFrequencyBandsPerLevel layers,
+	// and mips 1..DecompositionLevels-1 in `coarse_texture` with 12 layers).
 	id<MTLTexture> texture;
+	id<MTLTexture> coarse_texture;
 	// 4 layer array views, one per component and level. Written as an image and
 	// sampled as an array.
 	id<MTLTexture> component_layer_views[NumComponents][DecompositionLevels];

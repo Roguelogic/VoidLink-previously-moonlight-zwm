@@ -500,14 +500,26 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     }
 
     PLENTRY firstEntry = decodeUnit->bufferList;
-    if ((activeVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0 &&
-        firstEntry != NULL &&
-        firstEntry->next == NULL &&
-        firstEntry->bufferType == BUFFER_TYPE_PICDATA) {
-        return [activeRenderer submitBorrowedPyroWaveBuffer:(const unsigned char *)firstEntry->data
-                                                     length:firstEntry->length
-                                                 decodeUnit:decodeUnit
-                                            decodeStartTime:decodeStartTime];
+    if ((activeVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0 && firstEntry != NULL) {
+        if (firstEntry->next == NULL &&
+            (firstEntry->bufferType == BUFFER_TYPE_PICDATA ||
+             firstEntry->bufferType == BUFFER_TYPE_RECORD_START)) {
+            return [activeRenderer submitBorrowedPyroWaveBuffer:(const unsigned char *)firstEntry->data
+                                                         length:firstEntry->length
+                                                     decodeUnit:decodeUnit
+                                                decodeStartTime:decodeStartTime];
+        }
+        BOOL hasLostShard = NO;
+        for (PLENTRY checkEntry = firstEntry; checkEntry != NULL; checkEntry = checkEntry->next) {
+            if (checkEntry->bufferType == BUFFER_TYPE_LOST) {
+                hasLostShard = YES;
+                break;
+            }
+        }
+        if (hasLostShard) {
+            return [activeRenderer submitPartialPyroWaveDecodeUnit:decodeUnit
+                                                   decodeStartTime:decodeStartTime];
+        }
     }
 
     if (firstEntry != NULL &&
@@ -550,8 +562,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
 
     PLENTRY entry = decodeUnit->bufferList;
     while (entry != NULL) {
+        BOOL isPicData = (entry->bufferType == BUFFER_TYPE_PICDATA) ||
+                         ((activeVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) != 0 &&
+                          entry->bufferType == BUFFER_TYPE_RECORD_START);
         // Submit parameter set NALUs directly since no copy is required by the decoder
-        if (entry->bufferType != BUFFER_TYPE_PICDATA) {
+        if (!isPicData) {
             ret = [activeRenderer submitDecodeBuffer:(unsigned char*)entry->data
                                               length:entry->length
                                           bufferType:entry->bufferType
@@ -1302,6 +1317,9 @@ void ClDs5HapticsIrV2(const LI_DS5_HAPTICS_IR_FRAME_V2* frame)
 
     LiInitializeStreamConfiguration(&_streamConfig);
     _streamConfig.colorRange = config.fullColorRange ? 1 : 0;
+    if ((config.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
+        _streamConfig.colorSpace = COLORSPACE_REC_709;
+    }
     fullColorRange = config.fullColorRange;
     // request10BitCodec = config.enableHdr || config.sdrPerformanceWorkaround;
     request10BitCodec = config.enableHdr;
@@ -1324,8 +1342,8 @@ void ClDs5HapticsIrV2(const LI_DS5_HAPTICS_IR_FRAME_V2* frame)
         _streamConfig.streamingRemotely = STREAM_CFG_LOCAL;
         _streamConfig.packetSize = 1392;
     }
-    else if ([Utils isActiveNetworkVPN]) {
-        // Force remote streaming mode when a VPN is connected
+    else if ([Utils isAddressRoutedOverVPN:config.host]) {
+        // Force remote streaming mode when routed through a VPN interface
         _streamConfig.streamingRemotely = STREAM_CFG_REMOTE;
         _streamConfig.packetSize = 1024;
     }

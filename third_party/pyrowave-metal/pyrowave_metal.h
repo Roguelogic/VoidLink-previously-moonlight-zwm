@@ -280,6 +280,11 @@ pyrowave_decoder_destroy(pyrowave_decoder decoder);
 PYROWAVE_PUBLIC_API void
 pyrowave_decoder_clear(pyrowave_decoder decoder);
 
+// Marks the GPU zero-block cache dirty so the next decode explicitly clears all
+// zero-valued 32x32 wavelet blocks (e.g. after a failed Metal command buffer).
+PYROWAVE_PUBLIC_API void
+pyrowave_decoder_invalidate_zero_state(pyrowave_decoder decoder);
+
 // A frame is potentially split into multiple packets.
 // If a packet is pushed for a frame that is deemed to arrive earlier, it is dropped.
 // A packet pushed for a frame with a higher sequence clears the queued frame and starts a new one.
@@ -342,6 +347,24 @@ pyrowave_decoder_decode_record_frame_gpu(pyrowave_decoder decoder,
                                            const pyrowave_gpu_buffers *buffers,
                                            const void *frame_data,
                                            size_t frame_size);
+
+typedef struct pyrowave_record_shard
+{
+	const void *data;
+	size_t size;
+	bool lost;
+	bool record_start;
+} pyrowave_record_shard;
+
+// Decodes a partial or complete record-framed bitstream assembled across shards,
+// preserving the coarsest wavelet level and recovering valid detail blocks after packet loss.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_decoder_decode_partial_record_frame_gpu(pyrowave_decoder decoder,
+                                                   pyrowave_mtl_command_buffer command_buffer,
+                                                   const pyrowave_gpu_buffers *buffers,
+                                                   const pyrowave_record_shard *shards,
+                                                   size_t shard_count,
+                                                   size_t critical_shards);
 
 #ifdef __cplusplus
 }
