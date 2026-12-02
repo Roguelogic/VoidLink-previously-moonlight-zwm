@@ -15,7 +15,7 @@
 #include <Limelight.h>
 
 
-static const float QUICK_TAP_TIME_INTERVAL = 0.2;
+static const float QUICK_TAP_TIME_INTERVAL = 0.13;
 
 @interface RelativeTouchHandler () <UIGestureRecognizerDelegate>
 @end
@@ -25,6 +25,9 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     CGPoint latestMousePointerLocation, initialMousePointerLocation;
     CGPoint twoFingerTouchLocation;
     NSTimeInterval mousePointerTimestamp;
+    NSTimeInterval lastSingleTapUpTimestamp;
+    BOOL pendingTapRelease;
+    uint64_t pendingTapReleaseGeneration;
     CGRect streamViewBounds;
     BOOL firstTouchMoved;
     BOOL mousePointerMoved;
@@ -82,6 +85,9 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     firstTouchMoved = false;
     mousePointerMoved = false;
     mousePointerTimestamp = 0;
+    lastSingleTapUpTimestamp = 0;
+    pendingTapRelease = NO;
+    pendingTapReleaseGeneration = 0;
     
     // upper screen check
     _edgeTolerance = settings.edgeSlidingSensitivity.floatValue;
@@ -132,17 +138,24 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     return trackpadTouchHandler == nil || LiGetHostMacTrackpadSimulation();
 }
 
+- (void)flushPendingSingleTapRelease {
+    if (!self->pendingTapRelease) return;
+    self->pendingTapRelease = NO;
+    self->pendingTapReleaseGeneration++;
+    LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+}
+
 - (void)mouseRightClick {
+    [self flushPendingSingleTapRelease];
     if (trackpadTouchHandler && LiGetHostMacTrackpadSimulation()) {
         [trackpadTouchHandler reset];
     }
     multiTouchesDetected = false;
-    dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC));
+    dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.025 * NSEC_PER_SEC));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
         Log(LOG_D, @"Sending right mouse button press");
-        // Wait 100 ms to simulate a real button press
-        dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        dispatch_after(delay, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
         });
     });
@@ -167,6 +180,7 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     [trackpadTouchHandler reset];
     [cursorInertia stop];
     [gestureHandler endGestureWithStartInertialScroll:NO];
+    [self flushPendingSingleTapRelease];
     if (quickTapDetected) LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
     quickTapDetected = false;
     quickTapTouch = nil;
@@ -175,10 +189,12 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     mousePointerMoved = false;
     firstTouchMoved = false;
     mousePointerTimestamp = 0;
+    lastSingleTapUpTimestamp = 0;
     touchPointSpawnedAtUpperScreenEdge = false;
 }
 
 - (void)dealloc {
+    [self flushPendingSingleTapRelease];
     [trackpadTouchHandler reset];
     [cursorInertia stop];
     [streamView.streamFrameTopLayerView removeGestureRecognizer:_mouseRightClickTapRecognizer];
@@ -202,6 +218,7 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
      
     NSSet* currentTouches = [UITouchUtil touchesIn:streamView from:event];
     if(currentTouches.count >= 2 || (trackpadTouchHandler && multiTouchesDetected)){
+        [self flushPendingSingleTapRelease];
         if (trackpadTouchHandler) {
             if (!multiTouchesDetected) {
                 LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
@@ -233,11 +250,17 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
     CGPoint currentTouchLocation = [self locationOfTouch:candidateTouch];
     
     if([UITouchUtil touchesIn:streamView from:event].count == 1){
-        NSTimeInterval tapInterval = CACurrentMediaTime() - mousePointerTimestamp;
-        if(tapInterval < QUICK_TAP_TIME_INTERVAL
+        NSTimeInterval tapInterval = CACurrentMediaTime() - self->lastSingleTapUpTimestamp;
+        if(candidateTouch != nil
+           && self->pendingTapRelease
+           && tapInterval < QUICK_TAP_TIME_INTERVAL
            && [self isAdjacentTouches:currentTouchLocation from:initialMousePointerLocation]) {
             quickTapDetected = true;
+            self->pendingTapRelease = NO;
+            self->pendingTapReleaseGeneration++;
             NSLog(@"quick Tap Detected");
+        } else if (self->pendingTapRelease) {
+            [self flushPendingSingleTapRelease];
         }
         quickTapTouch = touches.anyObject;
     }
@@ -333,10 +356,11 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
 // Runs on the main thread: TouchPadGestureHandler may need to pan the zoomed stream view.
 // It converts the delta into relative mouse movement, or absolute cursor positions while zoomed.
 - (void)sendMouseMoveEvent:(CGPoint)currentLocation timestamp:(NSTimeInterval)timestamp{
-    bool isAdjacentPoints = [self isAdjacentPoints:initialMousePointerLocation from:currentLocation tolerance:currentSettings.relativeTouchSlideThreshold.floatValue];
+    CGFloat slideThreshold = currentSettings.relativeTouchSlideThreshold.floatValue;
+    bool withinSlideThreshold = hypotf(initialMousePointerLocation.x - currentLocation.x,
+                                       initialMousePointerLocation.y - currentLocation.y) <= slideThreshold;
 
-    if (!firstTouchMoved && !isAdjacentPoints) {
-        latestMousePointerLocation = currentLocation;
+    if (!firstTouchMoved && !withinSlideThreshold) {
         firstTouchMoved = true;
     }
     
@@ -361,28 +385,37 @@ static const float QUICK_TAP_TIME_INTERVAL = 0.2;
 
 // this will turn into a dragging anytime...
 - (void)sendLongMouseLeftButtonClickEvent{
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        // if (!self->isDragging){
-        Log(LOG_D, @"Sending left mouse button press");
-        LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
-        
-        // Wait 100 ms to simulate a real button press
-        dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QUICK_TAP_TIME_INTERVAL * NSEC_PER_SEC));
-        dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            if(!self->quickTapDetected){
-                LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
-            }
-            // else NSLog(@"Left mouse button release cancelled, keep pressing down, turning into dragging...");
-        });
-        // do not release the button if we're still dragging, this will prevent the dragging from being interrupted.
+    Log(LOG_D, @"Sending left mouse button press");
+    LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
+
+    self->lastSingleTapUpTimestamp = CACurrentMediaTime();
+    self->pendingTapRelease = YES;
+    uint64_t generation = ++self->pendingTapReleaseGeneration;
+
+    dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(QUICK_TAP_TIME_INTERVAL * NSEC_PER_SEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(delay, dispatch_get_main_queue(), ^{
+        RelativeTouchHandler *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf->pendingTapRelease &&
+            strongSelf->pendingTapReleaseGeneration == generation &&
+            !strongSelf->quickTapDetected) {
+            strongSelf->pendingTapRelease = NO;
+            LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
+        }
     });
 }
 
 - (void)sendShortMouseLeftButtonClickEvent{
-    dispatch_time_t delay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC));
-    dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    dispatch_time_t pressDelay = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC));
+    dispatch_time_t holdDuration = (int64_t)(0.025 * NSEC_PER_SEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(pressDelay, dispatch_get_main_queue(), ^{
+        RelativeTouchHandler *strongSelf = weakSelf;
+        if (!strongSelf) return;
         LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
-        dispatch_after(delay, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        dispatch_time_t releaseTime = dispatch_time(DISPATCH_TIME_NOW, holdDuration);
+        dispatch_after(releaseTime, dispatch_get_main_queue(), ^{
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
         });
     });

@@ -18,7 +18,7 @@
 #define LONG_PRESS_ACTIVATION_DELAY 0.650f
 
 // How far the finger can move before it cancels a right click
-#define LONG_PRESS_ACTIVATION_DELTA 0.02f
+#define LONG_PRESS_ACTIVATION_DELTA 0.012f
 
 // How long the double tap deadzone stays in effect between touch up and touch down
 #define DOUBLE_TAP_DEAD_ZONE_DELAY 0.250f
@@ -76,7 +76,7 @@ static int mouseButtonForCursorMove = BUTTON_LEFT;
     // _delayMouseLeftClick = true;
     dragButtonDown = false;
     
-    leftClickTimeThreshold = 0.1;
+    leftClickTimeThreshold = 0.045;
     
     // upper screen check
     _edgeTolerance = settings.edgeSlidingSensitivity.floatValue;
@@ -98,11 +98,11 @@ static int mouseButtonForCursorMove = BUTTON_LEFT;
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
             if(mouseButtonForCursorMove!=BUTTON_LEFT) LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, mouseButtonForCursorMove);
         }
+        self->rightButtonClicked = true;
         LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_RIGHT);
         dispatch_time_t delayShort = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC));
-        dispatch_after(delayShort, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        dispatch_after(delayShort, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
-            self->rightButtonClicked = true;
         });
     }
 }
@@ -241,15 +241,17 @@ static int mouseButtonForCursorMove = BUTTON_LEFT;
         CGPoint touchEndLocation = [capturedTouch locationInView:streamView];
         
         if(_delayMouseLeftClick){
-            if(CACurrentMediaTime()-touchBeganTimeStamp<leftClickTimeThreshold) {
-                if(CACurrentMediaTime()-lastTouchUp.timestamp<0.15
-                   && ![self isAdjacentPoints:touchEndLocation from:lastTouchUpLocation tolerance:30]) [streamView updateCursorLocation:touchEndLocation isMouse:NO];
-                if([self touchDidntMoveOnScreen:touchEndLocation] && !rightButtonClicked) [self sendShortMouseLeftButtonClickEvent];
-            }
-            else if(!rightButtonClicked){
+            if(dragButtonDown){
+                if(!rightButtonClicked){
                     LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
                     if(mouseButtonForCursorMove!=BUTTON_LEFT) LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, mouseButtonForCursorMove);
                     LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
+                }
+            }
+            else if(!rightButtonClicked){
+                if(CACurrentMediaTime()-lastTouchUp.timestamp<0.15
+                   && ![self isAdjacentPoints:touchEndLocation from:lastTouchUpLocation tolerance:30]) [streamView updateCursorLocation:touchEndLocation isMouse:NO];
+                if([self touchDidntMoveOnScreen:touchEndLocation]) [self sendShortMouseLeftButtonClickEvent];
             }
         }
         else{
@@ -273,15 +275,21 @@ static int mouseButtonForCursorMove = BUTTON_LEFT;
 }
 
 - (void)sendShortMouseLeftButtonClickEvent{
-    dispatch_time_t delayShort = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(leftClickDelay * NSEC_PER_SEC));
-    dispatch_time_t delayLong = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC));
-    dispatch_after(delayShort, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    int64_t holdNsec = (int64_t)(0.015 * NSEC_PER_SEC);
+    void (^pressAndRelease)(void) = ^{
         LiSendMouseButtonEvent(BUTTON_ACTION_PRESS, BUTTON_LEFT);
-        dispatch_after(delayLong, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, holdNsec), queue, ^{
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
             LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_RIGHT);
         });
-    });
+    };
+    if (leftClickDelay <= 0) {
+        pressAndRelease();
+        return;
+    }
+    dispatch_time_t delayShort = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(leftClickDelay * NSEC_PER_SEC));
+    dispatch_after(delayShort, queue, pressAndRelease);
 }
 
 - (bool)touchDidntMoveOnScreen:(CGPoint)touchLocation{

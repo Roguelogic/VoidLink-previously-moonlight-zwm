@@ -1598,10 +1598,9 @@ static CGFloat previousRollAngle = 0;
             [pencilTouches addObject:touch];
         }
         if (@available(iOS 13.4, *)) {
-            UITouch *touch = [touches anyObject];
             if (touch.type == UITouchTypeIndirectPointer) {
                 if (@available(iOS 14.0, *)) {
-                    if ([GCMouse current] != nil) {
+                    if ([GCMouse current] != nil && localMousePointerMode == 0) {
                         // We'll handle this with GCMouse. Do nothing here.
                         return;
                     }

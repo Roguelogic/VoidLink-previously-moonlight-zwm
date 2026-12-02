@@ -50,7 +50,7 @@ import UIKit
     @objc init(view: StreamView, settings: TemporarySettings) {
         streamView = view
         gestureSensitivity = max(0.05, CGFloat(settings.trackpadGestureSensitivity.floatValue))
-        macDecisionIntervals = PublicUtils.refreshRate >= 120 ? 4 : 2
+        macDecisionIntervals = PublicUtils.refreshRate >= 120 ? 2 : 1
         sender = TrackpadTouchSender(interpolateMoves: PublicUtils.refreshRate == 60)
         super.init()
     }
@@ -149,9 +149,12 @@ import UIKit
             macIntervalCount += 1
             let start = macDecisionStart ?? previous
             macDecisionStart = start
-            let clearPinch = macSeparationTravel >= 8.0 && macSeparationTravel - macMidpointTravel >= 4.0
-            let clearScroll = macMidpointTravel >= 8.0 && macSeparationTravel < macMidpointTravel * 0.35
-            guard macIntervalCount >= macDecisionIntervals || clearPinch || clearScroll else {
+            let clearPinch = macSeparationTravel >= 5.0 && macSeparationTravel - macMidpointTravel >= 3.0
+            let clearScroll = macMidpointTravel >= 5.0 && macSeparationTravel < macMidpointTravel * 0.35
+            let minimumDecisionTravel: CGFloat = 2.0
+            let reachedDecision = macIntervalCount >= macDecisionIntervals &&
+                (macMidpointTravel >= minimumDecisionTravel || macSeparationTravel >= minimumDecisionTravel)
+            guard reachedDecision || clearPinch || clearScroll else {
                 if macRotationReady {
                     sendMacRotation(from: previous, to: sample)
                 }
@@ -164,7 +167,7 @@ import UIKit
             } else if macMidpointTravel > 0 {
                 macGestureMode = macAxisTravel.dx > macAxisTravel.dy ? .horizontal : .vertical
             }
-            outputBaseline = macGestureMode == .magnify ? start : previous
+            outputBaseline = start
             resetMacSampling()
             macPreviousSample = sample
         }

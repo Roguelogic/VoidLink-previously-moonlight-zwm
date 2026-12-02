@@ -60,7 +60,7 @@ import UIKit
     private var intentTouchIDs: Set<ObjectIdentifier> = []
     private var intentStartLocations: [ObjectIdentifier: CGPoint] = [:]
     /// Finger travel (points) before a two-finger gesture is classified as zoom or scroll.
-    private let intentDecisionTravel: CGFloat = 12
+    private let intentDecisionTravel: CGFloat = 8
 
     /// Ends a touch gesture; absolute touch mode does not start scroll inertia.
     @objc func endGesture(startInertialScroll: Bool) {
@@ -163,11 +163,6 @@ import UIKit
             // Decide once per two-finger gesture whether it's a zoom or a scroll, so they don't fight each other.
             if twoFingerIntent == .undecided, let intent = classifyTwoFingerIntent(touch1, touch2) {
                 twoFingerIntent = intent
-                if intent == .scroll {
-                    // Keep the existing behavior: start emitting scroll on the next move.
-                    scrollVector = CGVector(dx: sendHorizontalScroll ? midPointDeltaX : 0, dy: midPointDeltaY)
-                    return
-                }
             }
             if twoFingerIntent != .scroll {
                 scrollVector = .zero

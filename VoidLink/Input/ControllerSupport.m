@@ -1674,11 +1674,16 @@ double rc_expo(double x, double expo) {
                 }
             }
 #endif
+            if (!isfinite(deltaX) || !isfinite(deltaY)) {
+                return;
+            }
             self->accumulatedDeltaX += deltaX / MOUSE_SPEED_DIVISOR;
             self->accumulatedDeltaY += -deltaY / MOUSE_SPEED_DIVISOR;
-            
-            short truncatedDeltaX = (short)self->accumulatedDeltaX;
-            short truncatedDeltaY = (short)self->accumulatedDeltaY;
+
+            double clampedX = fmin(fmax(trunc(self->accumulatedDeltaX), (double)INT16_MIN), (double)INT16_MAX);
+            double clampedY = fmin(fmax(trunc(self->accumulatedDeltaY), (double)INT16_MIN), (double)INT16_MAX);
+            short truncatedDeltaX = (short)clampedX;
+            short truncatedDeltaY = (short)clampedY;
             
             if (truncatedDeltaX != 0 || truncatedDeltaY != 0) {
                 LiSendMouseMoveEvent(truncatedDeltaX, truncatedDeltaY);
